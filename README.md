@@ -1,5 +1,7 @@
 # agentic-dev
 
+[![CI](https://github.com/MarionMBC/agentic-dev/actions/workflows/ci.yml/badge.svg)](https://github.com/MarionMBC/agentic-dev/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 > **agentic-dev** is an open-source (MIT) framework for agentic software development on top of
 > [Hermes Agent](https://github.com/NousResearch/hermes-agent) and Claude Code. The LLM decides what to do; a
 > deterministic CLI decides whether it may proceed: task state machine with bounded fix loops, quality gates,

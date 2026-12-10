@@ -1,0 +1,238 @@
+# agentic-dev
+
+> **agentic-dev** is an open-source (MIT) framework for agentic software development on top of
+> [Hermes Agent](https://github.com/NousResearch/hermes-agent) and Claude Code. The LLM decides what to do; a
+> deterministic CLI decides whether it may proceed: task state machine with bounded fix loops, quality gates,
+> security scanners (gitleaks, osv-scanner, semgrep, trivy), visual QA with Playwright and honest evidence reports.
+> Documentation below is in Spanish; contributions in English or Spanish are welcome.
+
+Framework de desarrollo agéntico sobre **Hermes Agent v0.21.4** (Nous Research): modular,
+reutilizable entre repos y persistente por proyecto.
+
+**División de responsabilidades**
+- **Hermes (LLM)** decide qué hacer: razona, delega, escribe código.
+- **`agentic-dev` (CLI determinista)** decide si se puede seguir y guarda la evidencia: discovery, máquina de estados con loops acotados, quality gates, scanners de seguridad, captura visual, artifacts y conocimiento.
+
+Un modelo puede equivocarse sobre si "ya pasó". Un exit code no.
+
+## Arquitectura
+
+```
+                        ┌──────────────────── Hermes Agent ────────────────────┐
+ pedido ──► /agentic-orchestrator (skill)                                       │
+            │  delegate_task(goal="skill_view('agentic-<rol>') …")              │
+            ├─► agentic-spec ─► agentic-architect ─► agentic-coder            │
+            ├─► agentic-tester ─► agentic-reviewer* ─► agentic-security*       │  * en paralelo, contexto limpio
+            ├─► agentic-visual-qa ─► agentic-docs ─► agentic-skill-scout      │
+            │  plugin agentic-dev: guard pre_tool_call + estado de tarea en el prompt
+            └───────────────┬───────────────────────────────────────────────────┘
+                            │ terminal
+                ┌───────────▼──────────── agentic-dev CLI ────────────────────┐
+                │ task (máquina de estados) · gates · security · visual       │
+                │ artifact · learn · discover · init · doctor                 │
+                └───────────┬─────────────────────────────────────────────────┘
+                            ▼
+      repo/.agent/  (contexto, decisiones, conocimiento, artifacts por tarea)
+```
+
+### Qué aporta Hermes y qué construye agentic-dev
+
+| Necesidad | Mecanismo real en Hermes | Qué construye agentic-dev |
+|---|---|---|
+| Agentes especializados | Las skills (`SKILL.md`) + `delegate_task`, que **no** acepta persona, skills ni toolsets por tarea | 10 skills de rol. El rol se pasa en el `goal` («`skill_view('agentic-X')` primero») |
+| Punto de entrada | Slash command por skill y bundles | Bundle `/agentic-dev` + skill `/agentic-orchestrator` |
+| Skills compartidas entre repos | `skills.external_dirs` | Este repo registrado como directorio externo: `git pull` actualiza todas las máquinas |
+| Skills propias del proyecto | `<repo>/.agents/skills` (sólo si el repo es de confianza) | Scout que crea skills y `hermes skills trust` en `init` |
+| Contexto por repo | `AGENTS.md` o `.hermes.md` (Hermes carga sólo el primero que exista) | Bloque gestionado e idempotente en el archivo que corresponda |
+| Memoria de proyecto | No existe (la memoria de Hermes es global y ocupa ~2 KB) | `.agent/` con contexto, decisiones y conocimiento |
+| Loops acotados | Guardrails de herramientas, pero no un pipeline | `agentic-dev task`: límites por gate, total y por error repetido |
+| Seguridad de acciones | Aprobaciones, que `hermes -z` desactiva (fuerza YOLO); tirith no existe en Windows | Plugin guard `pre_tool_call`: pide aprobación en modo interactivo y **bloquea** en modo desatendido |
+| SAST y secretos | `hermes security audit` sólo revisa el propio venv de Hermes | gitleaks + osv-scanner + semgrep + trivy, normalizados |
+| QA visual | Herramientas `browser_*` (interactivo) | Captura determinista con `visual/shot.mjs` (Playwright): desktop y mobile, consola, red y overflow |
+| Evidencia | — | `artifacts/TASK-NNN-fecha-slug/` con `report.md` honesto |
+
+## Pipeline (state machine)
+
+```
+DISCOVER → SPEC → PLAN → IMPLEMENT → TEST → REVIEW → SECURITY → VISUAL_QA → DOCS → ARTIFACT → DONE
+                             ▲          │       │         │           │
+                             └── FIX ◄──┴───────┴─────────┴───────────┘   retest vuelve a TEST (regresiones)
+cualquier gate ─► BLOCKED (límite alcanzado) ─► resume (sólo un humano)
+```
+
+Estas reglas se hacen cumplir en código, no dependen del prompt:
+
+- `SPEC → PLAN` exige `spec.md`, y `ARTIFACT → DONE` exige `report.md`.
+- Límites por defecto:
+  - intentos de fix por gate: TEST 3, REVIEW 2, SECURITY 2, VISUAL_QA 2;
+  - total de ciclos de fix: 6;
+  - el mismo error (misma firma) más de 2 veces pasa a `BLOCKED` con el motivo «el enfoque no converge».
+- Sólo se pueden omitir `VISUAL_QA` y `DOCS`, y siempre con motivo. El motivo queda en el timeline y en el reporte.
+- Los niveles de evidencia (implementado, probado, verificado) los marca la máquina de estados, no el modelo.
+
+Los límites se configuran en `.agent/config.json` → `limits`.
+
+## Requisitos
+
+- Python ≥ 3.11 y git.
+- Hermes Agent (v0.21+) o Claude Code como agente.
+- Opcionales: gitleaks, osv-scanner, semgrep y trivy (gate de seguridad); Node.js + Playwright (QA visual).
+
+## Instalación (una vez por máquina)
+
+```bash
+git clone https://github.com/MarionMBC/agentic-dev.git ~/agentic-dev   # o la ruta que prefieras
+cd ~/agentic-dev
+uv tool install --editable .               # o: pip install -e .   (instala el CLI `agentic-dev`)
+(cd visual && npm install && npx playwright install chromium)   # opcional: QA visual
+agentic-dev install-hermes                 # external_dirs + plugin + bundle + delegation
+agentic-dev doctor
+```
+
+Scanners, instalados en local (si faltan, el runner cae a la imagen Docker equivalente; si tampoco hay Docker, el scanner queda como `not_run`, que **nunca** cuenta como limpio):
+
+```bash
+go install github.com/zricethezav/gitleaks/v8@latest
+go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+uv tool install semgrep
+winget install AquaSecurity.Trivy          # o brew/apt
+```
+
+Hermes necesita un provider:
+
+- Con `hermes model` configuras uno de forma persistente.
+- También puedes elegirlo por ejecución, p. ej. `--provider copilot`, que usa la credencial de `gh`.
+
+## Configuración por variables de entorno
+
+| Variable | Para qué |
+|---|---|
+| `AGENTIC_DEV_ALLOW` | Categorías de alto impacto autorizadas en una ejecución desatendida (p. ej. `push,deploy`) |
+| `AGENTIC_DEV_AUTONOMY` | Nivel de autonomía (`guarded` por defecto; también `.agent/config.json` o `~/.agentic-dev/policy.json`) |
+| `AGENTIC_DEV_PROTECTED_BRANCHES` | Ramas extra protegidas contra force-push (separadas por coma) |
+| `AGENTIC_DEV_RUNNER` | `1` activa el modo runner (agente desatendido sin push, deploy, secretos ni clientes SQL) |
+| `AGENTIC_DEV_RUNNER_DENY_HOSTS` | Hosts (IPs o nombres) que el agente en modo runner no puede nombrar, separados por coma. Sin valores por defecto |
+| `AGENTIC_DEV_CLAUDE_CONFIG_DIR` | Directorio de configuración de Claude Code para los workers (`CLAUDE_CONFIG_DIR`); por defecto `~/.claude-otros` |
+| `AGENTIC_DEV_CLAUDE_PROFILE` | `claude` usa el perfil estándar (`~/.claude`) en lugar del anterior |
+| `YOUTRACK_TOKEN` | Token de YouTrack (nunca se guarda en archivos) |
+
+## Uso por repo
+
+```bash
+cd mi-repo
+agentic-dev init --security-baseline         # discovery + .agent/ + contexto Hermes + docker + skills
+hermes                                       # sesión interactiva; el plugin inyecta el estado
+> /agentic-orchestrator agrega paginación al listado de usuarios
+# o sin interacción:
+agentic-dev run --oneshot --provider copilot --model claude-sonnet-5 "agrega paginación al listado"
+```
+
+En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para autorizarlas explícitamente en una ejecución: `AGENTIC_DEV_ALLOW=push,deploy`.
+
+### Comandos
+
+| Comando | Qué hace |
+|---|---|
+| `agentic-dev init [path] [--install-skills] [--propose-docker] [--security-baseline] [--no-agents-md]` | Instalador por repo |
+| `agentic-dev discover [--json]` | Detecta el stack sin escribir nada |
+| `agentic-dev task new "título" --request "..." [--ui]` | Crea `TASK-NNN` |
+| `agentic-dev task advance\|fail\|retest\|skip\|resume\|status T` | Transiciones de estado (exit 2 = FIX, 3 = BLOCKED, 4 = transición inválida) |
+| `agentic-dev gates [--task T] [--only build,test]` | Ejecuta build, lint, typecheck, format, test y e2e |
+| `agentic-dev security [--task T] [--only secrets,deps,sast,config]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) |
+| `agentic-dev visual --task T --label before\|after --start [--paths /a,/b]` | Screenshots y reporte de consola y red |
+| `agentic-dev artifact build T` | Genera `report.md` |
+| `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |
+| `agentic-dev run "pedido" [--oneshot]` | Lanza Hermes con el orquestador precargado |
+| `agentic-dev install-hermes` / `doctor` | Integración con Hermes y diagnóstico |
+
+## YouTrack (opcional, por repo)
+
+```bash
+agentic-dev youtrack setup --url https://example.youtrack.cloud --project DEMO   # detecta estados reales del proyecto
+agentic-dev youtrack status | search "texto" | link TASK-001 DEMO-12 | sync | off
+```
+
+- **Token:** sólo se lee de la variable de entorno (`YOUTRACK_TOKEN` por defecto). Nunca queda en `config.json`, en los reportes ni en la imagen Docker (`compose.agent.yml` lo pasa desde el host).
+- **Buscar antes de crear:** `task new` busca issues relacionadas con varios juegos de palabras clave.
+  - Si encuentra alguna, **no crea nada** (exit 7) y las lista, con id, estado y link.
+  - Para retomar una existente: `--issue ID`. Para crear una nueva igualmente: `--youtrack-create`.
+- **Sincronización automática** con la issue:
+
+  | Evento de la tarea | Qué hace en YouTrack |
+  |---|---|
+  | inicio | pasa a *In Progress* |
+  | spec aprobada | comenta la spec |
+  | implementado | comenta los archivos tocados |
+  | cada fallo (FIX) | comenta el fallo |
+  | BLOCKED | comenta el motivo |
+  | cierre | pasa a *To Verify* (o se queda en *In Progress* si el proyecto no tiene esa columna) y comenta nivel de evidencia, gates, seguridad, rama/HEAD, «sin desplegar» y el punto de rollback |
+
+- *Done* lo pone siempre un humano.
+- Si YouTrack no responde, la tarea local sigue avanzando: los eventos se encolan y se reenvían con `agentic-dev youtrack sync`.
+
+## Estructura por repo
+
+```
+AGENTS.md                (bloque agentic-dev; se respeta el resto del archivo)
+.agents/skills/          skills propias del repo (Hermes las carga si el repo es de confianza)
+.agent/
+  config.json            comandos de gates, límites, seguridad, visual y plan de skills (editable)
+  project-context.md     generado por discovery (se regenera)
+  discovery.json
+  architecture.md  conventions.md  decisions.md  known-issues.md
+  knowledge/             common-errors · framework-errors · security-patterns · debugging-patterns
+  skills/  specs/  reports/
+  docker/compose.agent.yml   servicio de herramientas; no reemplaza el Docker del proyecto
+  artifacts/TASK-001-2026-09-22-slug/
+     request.md spec.md plan.md implementation.md tests.md review.md
+     security.md security.json gates.json visual.md visual.json
+     screenshots/  state.json  report.md
+```
+
+## Docker
+
+`docker build -t agentic-dev:latest -f docker/Dockerfile .` construye una imagen de herramientas con:
+
+- Node y Chromium (Playwright);
+- Python y uv;
+- gitleaks, osv-scanner, trivy y semgrep;
+- el CLI `agentic-dev`.
+
+Cada repo recibe `.agent/docker/compose.agent.yml` para correr gates y seguridad de forma reproducible:
+
+```bash
+docker compose -f .agent/docker/compose.agent.yml run --rm agent gates
+```
+
+Criterios:
+
+- Los Dockerfile y compose que ya tenga el proyecto no se tocan.
+- `--propose-docker` sólo escribe una propuesta en `.agent/docker/proposed/` cuando el repo no tiene ninguno.
+
+## Seguridad del propio sistema
+
+| Categoría | Interactivo | Desatendido (`-z`) |
+|---|---|---|
+| deploy, push, merge, rebase, destructive-git, delete-branch, drop-database, mass-delete, cloud-infra, publish, rotate-credentials, payments, remote-write | aprobación humana (compuerta de Hermes) | bloqueado |
+| force-push, lectura de `.env`, claves y credenciales | bloqueado | bloqueado |
+
+- Los reportes pasan por redacción: tokens, claves y JWT se enmascaran.
+- gitleaks se ejecuta con `--redact` y su salida cruda se borra.
+- El discovery registra sólo los **nombres** de los archivos `.env*`.
+- El plugin bundled `security-guidance` (en modo aviso) complementa con alertas al escribir código peligroso.
+
+## Tests
+
+```bash
+uv run --with pytest --no-project python -m pytest -q tests
+# o: pip install -e . pytest && pytest -q
+```
+
+## Contribuir
+
+Issues y pull requests son bienvenidos. Lee [CONTRIBUTING.md](CONTRIBUTING.md) antes de abrir un PR y
+[SECURITY.md](SECURITY.md) para reportar vulnerabilidades (no por issues públicas).
+
+## Licencia
+
+[MIT](LICENSE) © 2026 MarionMBC and agentic-dev contributors.

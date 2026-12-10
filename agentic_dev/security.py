@@ -1,0 +1,289 @@
+"""Security scanning: secrets (gitleaks), dependencies (osv-scanner), SAST (semgrep), IaC/config (trivy).
+
+Each scanner is optional: local binary first, Docker image as fallback, otherwise reported
+as NOT RUN (never as clean). Findings are normalized; secret values are never stored.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .util import now_iso, redact, run, which
+
+# semgrep (Python) revienta con la consola cp1252 de Windows y el reporte sale "sast: error"
+# con 0 hallazgos, que se lee como limpio. UTF-8 para los escáneres hijos (lo heredan).
+os.environ.setdefault("PYTHONUTF8", "1")
+
+SEV_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
+DOCKER_IMAGES = {
+    "gitleaks": "zricethezav/gitleaks:latest",
+    "osv-scanner": "ghcr.io/google/osv-scanner:latest",
+    "semgrep": "semgrep/semgrep:latest",
+    "trivy": "aquasec/trivy:latest",
+}
+
+
+def _docker_ok() -> bool:
+    if not which("docker"):
+        return False
+    try:
+        return subprocess.run(["docker", "info"], capture_output=True, timeout=20).returncode == 0
+    except Exception:
+        return False
+
+
+def _runner(tool: str, root: Path, args_local: list[str], args_docker: list[str], timeout: int = 900):
+    exe = which(tool)
+    if exe:
+        return run([exe, *args_local], root, timeout=timeout), "local"
+    if _docker_ok():
+        cmd = ["docker", "run", "--rm", "-v", f"{root}:/src", "-w", "/src", DOCKER_IMAGES[tool], *args_docker]
+        return run(cmd, root, timeout=timeout), "docker"
+    return None, "missing"
+
+
+def _load(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def _rel(root: Path, f: str | None) -> str:
+    f = (f or "").replace("\\", "/")
+    base = root.as_posix().rstrip("/") + "/"
+    return f[len(base):] if f.lower().startswith(base.lower()) else f.removeprefix("/src/")
+
+
+def scan_secrets(root: Path, out: Path) -> dict:
+    rep = out / "gitleaks.json"
+    r, how = _runner("gitleaks", root,
+                     ["dir", str(root), "--report-format", "json", "--report-path", str(rep), "--redact", "--no-banner", "--exit-code", "0"],
+                     ["dir", "/src", "--report-format", "json", "--report-path", "/src/.agent/reports/_tmp/gitleaks.json", "--redact", "--no-banner", "--exit-code", "0"])
+    if r is None:
+        return {"tool": "gitleaks", "status": "not_run", "reason": "gitleaks no instalado y Docker no disponible", "findings": []}
+    if how == "docker":
+        rep = root / ".agent" / "reports" / "_tmp" / "gitleaks.json"
+    data = _load(rep) or []
+    findings = [{"tool": "gitleaks", "category": "secret", "severity": "high", "id": f.get("RuleID"),
+                 "title": f"Posible secreto ({f.get('RuleID')})", "file": _rel(root, f.get("File")), "line": f.get("StartLine")}
+                for f in data if not _rel(root, f.get("File")).startswith(".agent/")]
+    rep.unlink(missing_ok=True)  # even redacted, do not keep raw scanner output with matches
+    return {"tool": "gitleaks", "status": "ran" if r["exit_code"] in (0, 1) else "error", "via": how,
+            "findings": findings, "error": None if r["exit_code"] in (0, 1) else r["output_tail"]}
+
+
+def scan_deps(root: Path, out: Path) -> dict:
+    rep = out / "osv.json"
+    r, how = _runner("osv-scanner", root,
+                     ["scan", "source", "-r", "--format", "json", "--output", str(rep), str(root)],
+                     ["scan", "source", "-r", "--format", "json", "--output", "/src/.agent/reports/_tmp/osv.json", "/src"])
+    if r is None:
+        return {"tool": "osv-scanner", "status": "not_run", "reason": "osv-scanner no instalado y Docker no disponible", "findings": []}
+    if how == "docker":
+        rep = root / ".agent" / "reports" / "_tmp" / "osv.json"
+    data = _load(rep) or {}
+    findings = []
+    for res in data.get("results", []):
+        src = res.get("source", {}).get("path", "")
+        for pkg in res.get("packages", []):
+            name = pkg.get("package", {}).get("name")
+            ver = pkg.get("package", {}).get("version")
+            groups = {g.get("ids", [""])[0]: g for g in pkg.get("groups", [])}
+            for v in pkg.get("vulnerabilities", []):
+                sev = "unknown"
+                g = groups.get(v.get("id"))
+                ms = (g or {}).get("max_severity")
+                if ms:
+                    try:
+                        s = float(ms)
+                        sev = "critical" if s >= 9 else "high" if s >= 7 else "medium" if s >= 4 else "low"
+                    except ValueError:
+                        pass
+                dbsev = (v.get("database_specific") or {}).get("severity")
+                if sev == "unknown" and isinstance(dbsev, str):
+                    sev = {"moderate": "medium"}.get(dbsev.lower(), dbsev.lower())
+                findings.append({"tool": "osv-scanner", "category": "dependency", "severity": sev, "id": v.get("id"),
+                                 "title": f"{name}@{ver}: {v.get('summary') or v.get('id')}", "file": Path(src).name, "line": None})
+    ok = r["exit_code"] in (0, 1, 128)  # 128 = no packages found
+    return {"tool": "osv-scanner", "status": "ran" if ok else "error", "via": how, "findings": findings,
+            "error": None if ok else r["output_tail"]}
+
+
+def scan_sast(root: Path, out: Path) -> dict:
+    rep = out / "semgrep.json"
+    base = ["scan", "--config", "p/default", "--config", "p/owasp-top-ten", "--metrics", "off", "--json", "--quiet",
+            "--exclude", ".agent", "--exclude", "node_modules", "--exclude", "dist", "--exclude", "build"]
+    r, how = _runner("semgrep", root, [*base, "--output", str(rep), str(root)],
+                     [*base, "--output", "/src/.agent/reports/_tmp/semgrep.json", "/src"], timeout=1800)
+    if r is None:
+        return {"tool": "semgrep", "status": "not_run", "reason": "semgrep no instalado y Docker no disponible", "findings": []}
+    if how == "docker":
+        rep = root / ".agent" / "reports" / "_tmp" / "semgrep.json"
+    data = _load(rep) or {}
+    sevmap = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+    findings = [{"tool": "semgrep", "category": "sast",
+                 "severity": ((f.get("extra", {}).get("metadata", {}) or {}).get("impact", "") or "").lower()
+                 or sevmap.get(f.get("extra", {}).get("severity"), "unknown"),
+                 "id": f.get("check_id", "").split(".")[-1], "title": redact(f.get("extra", {}).get("message", ""))[:200],
+                 "file": Path(f.get("path", "")).as_posix().replace(root.as_posix() + "/", ""), "line": f.get("start", {}).get("line")}
+                for f in data.get("results", [])]
+    ok = r["exit_code"] in (0, 1) and data
+    return {"tool": "semgrep", "status": "ran" if ok else "error", "via": how, "findings": findings,
+            "error": None if ok else r["output_tail"]}
+
+
+def scan_config(root: Path, out: Path) -> dict:
+    rep = out / "trivy.json"
+    base = ["fs", "--scanners", "misconfig", "--format", "json", "--quiet", "--skip-dirs", "node_modules", "--skip-dirs", ".agent"]
+    r, how = _runner("trivy", root, [*base, "--output", str(rep), str(root)],
+                     [*base, "--output", "/src/.agent/reports/_tmp/trivy.json", "/src"])
+    if r is None:
+        return {"tool": "trivy", "status": "not_run", "reason": "trivy no instalado y Docker no disponible", "findings": []}
+    if how == "docker":
+        rep = root / ".agent" / "reports" / "_tmp" / "trivy.json"
+    data = _load(rep) or {}
+    findings = []
+    for res in data.get("Results", []) or []:
+        for m in res.get("Misconfigurations", []) or []:
+            findings.append({"tool": "trivy", "category": "config", "severity": (m.get("Severity") or "unknown").lower(),
+                             "id": m.get("ID"), "title": m.get("Title"), "file": res.get("Target"),
+                             "line": (m.get("CauseMetadata") or {}).get("StartLine")})
+    ok = r["exit_code"] == 0
+    return {"tool": "trivy", "status": "ran" if ok else "error", "via": how, "findings": findings,
+            "error": None if ok else r["output_tail"]}
+
+
+SCANNERS = {"secrets": scan_secrets, "deps": scan_deps, "sast": scan_sast, "config": scan_config}
+
+
+def _git_out(root: Path, *args: str) -> str:
+    p = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return p.stdout if p.returncode == 0 else ""
+
+
+def _finding_key(f: dict) -> tuple:
+    return (f.get("tool"), f.get("id"), f.get("file"))
+
+
+_LOCKFILE_NAMES = {
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "poetry.lock", "Pipfile.lock", "requirements.txt", "uv.lock", "go.sum", "Cargo.lock",
+    "composer.lock", "Gemfile.lock", "pubspec.lock", "packages.lock.json",
+}
+
+
+def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on: str) -> tuple[list[dict], list[str]]:
+    """Findings in files changed since `base` that are not already present in those same files at `base`.
+
+    The base versions of the changed files are materialized in a temp dir and scanned with the same scanners;
+    findings are matched by (tool, rule id, file) with multiplicity, so line shifts don't create false "new"s.
+    Dependency findings are keyed by the lockfile's basename, the same way `scan_deps` reports them.
+    """
+    changed = [f for f in _git_out(root, "diff", "--name-only", base, "HEAD").splitlines()
+               if f and not f.startswith(".agent/")]
+    if not changed:
+        return [], []
+    names = set(changed) | {Path(f).name for f in changed}
+    current = [f for s in res["scanners"].values() for f in s["findings"] if f.get("file") in names]
+    # Dependency findings are keyed by the lockfile's BASENAME, so the current scan of a changed
+    # `package-lock.json` also counts every other tracked `package-lock.json` (e.g. functions/).
+    # Materialize those same-named siblings at base too, or their pre-existing advisories show up as
+    # "new" (repo web TASK-042, 2026-11-02: version-line bump → 3 false new findings).
+    changed_names = {Path(f).name for f in changed}
+    siblings = [f for f in _git_out(root, "ls-files").splitlines()
+                if f and f not in changed and Path(f).name in changed_names and Path(f).name in _LOCKFILE_NAMES]
+    tmp = Path(tempfile.mkdtemp(prefix="agentic-sec-base-"))
+    try:
+        for rel in changed + siblings:
+            blob = subprocess.run(["git", "show", f"{base}:{rel}"], cwd=root, capture_output=True)
+            if blob.returncode == 0:
+                dst = tmp / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(blob.stdout)
+        base_res = run_security(tmp, only=only, fail_on=fail_on)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    pool: dict[tuple, int] = {}
+    for f in (f for s in base_res["scanners"].values() for f in s["findings"]):
+        pool[_finding_key(f)] = pool.get(_finding_key(f), 0) + 1
+    new = []
+    for f in current:
+        k = _finding_key(f)
+        if pool.get(k, 0) > 0:
+            pool[k] -= 1
+        else:
+            new.append(f)
+    return new, changed
+
+
+def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high", baseline: str | None = None) -> dict:
+    """Run the scanners. With `baseline` (a git ref, normally the task's base commit) only findings that are
+    NEW in the files changed since that ref block: pre-existing debt (secrets in history, vulnerable
+    lockfiles, third-party scripts) is still listed, but it doesn't send an unrelated task to FIX."""
+    out = Path(tempfile.mkdtemp(prefix="agentic-sec-"))
+    (root / ".agent" / "reports" / "_tmp").mkdir(parents=True, exist_ok=True)
+    results = {"ran_at": now_iso(), "fail_on": fail_on, "scanners": {}}
+    for name, fn in SCANNERS.items():
+        if only and name not in only:
+            continue
+        try:
+            results["scanners"][name] = fn(root, out)
+        except Exception as e:  # a broken scanner must not look like a clean one
+            results["scanners"][name] = {"tool": name, "status": "error", "error": str(e), "findings": []}
+    all_f = [f for s in results["scanners"].values() for f in s["findings"]]
+    counts = {s: sum(1 for f in all_f if f["severity"] == s) for s in SEV_ORDER}
+    threshold = SEV_ORDER[: SEV_ORDER.index(fail_on) + 1]
+    blocking = [f for f in all_f if f["severity"] in threshold or f["category"] == "secret"]
+    results["counts"] = counts
+    results["not_run"] = [n for n, s in results["scanners"].items() if s["status"] != "ran"]
+    if baseline:
+        new, changed = new_since(root, baseline, results, only, fail_on)
+        results["baseline"] = {"ref": baseline, "changed_files": len(changed), "new_findings": new,
+                               "preexisting_blocking": len(blocking)}
+        blocking = [f for f in new if f["severity"] in threshold or f["category"] == "secret"]
+    results["blocking"] = len(blocking)
+    results["status"] = "failed" if blocking else ("incomplete" if results["not_run"] else "passed")
+    for f in (root / ".agent" / "reports" / "_tmp").glob("*"):
+        f.unlink(missing_ok=True)
+    return results
+
+
+def security_markdown(res: dict) -> str:
+    c = res["counts"]
+    lines = ["# Security review (automático)", "", f"Ejecutado: {res['ran_at']} · umbral bloqueante: `{res['fail_on']}` · estado: **{res['status']}**", "",
+             "| Scanner | Herramienta | Estado | Vía | Hallazgos |", "|---|---|---|---|---|"]
+    for name, s in res["scanners"].items():
+        lines.append(f"| {name} | {s['tool']} | {s['status']} | {s.get('via', '-')} | {len(s['findings'])} |")
+    lines += ["", "Severidades: " + " · ".join(f"{k}: {v}" for k, v in c.items() if v), ""]
+    if res.get("baseline"):
+        b = res["baseline"]
+        lines += [f"**Modo diff contra `{b['ref']}`**: {b['changed_files']} archivos cambiados · "
+                  f"**{len(b['new_findings'])} hallazgos nuevos** · {b['preexisting_blocking']} bloqueantes del repo completo "
+                  "(deuda preexistente: se listan, no bloquean la tarea). `--full` para bloquear por el repo completo.", ""]
+        if b["new_findings"]:
+            lines += ["### Hallazgos nuevos (bloquean según umbral)", "", "| Sev | Tipo | ID | Archivo:línea |", "|---|---|---|---|"]
+            lines += [f"| {f['severity']} | {f['category']} | {f['id']} | {f['file']}:{f['line'] or ''} |" for f in b["new_findings"]]
+            lines.append("")
+    if res["not_run"]:
+        lines += [f"**No ejecutados (NO equivale a limpio):** {', '.join(res['not_run'])}", ""]
+        for n in res["not_run"]:
+            s = res["scanners"][n]
+            lines.append(f"- {n}: {s.get('reason') or (s.get('error') or '')[:300]}")
+        lines.append("")
+    all_f = sorted((f for s in res["scanners"].values() for f in s["findings"]),
+                   key=lambda f: SEV_ORDER.index(f["severity"]) if f["severity"] in SEV_ORDER else 9)
+    if all_f:
+        lines += ["## Hallazgos", "", "| Sev | Tipo | ID | Archivo:línea | Detalle |", "|---|---|---|---|---|"]
+        for f in all_f[:200]:
+            lines.append(f"| {f['severity']} | {f['category']} | {f['id']} | {f['file']}:{f['line'] or ''} | {str(f['title']).replace('|', '/')[:140]} |")
+        if len(all_f) > 200:
+            lines.append(f"\n… {len(all_f) - 200} hallazgos más omitidos.")
+    lines += ["", "## Revisión manual (Security Agent)", "",
+              "Checklist OWASP a completar por el agente sobre el diff: authn, authz, validación de inputs, XSS, CSRF, SQLi, SSRF, "
+              "command injection, path traversal, deserialización insegura, configuración insegura, permisos excesivos, exposición de datos.", ""]
+    return "\n".join(lines)

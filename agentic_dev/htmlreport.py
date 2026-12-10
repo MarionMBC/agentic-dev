@@ -1,0 +1,136 @@
+"""Render a task report.md as one self-contained HTML page, ready to publish as a claude.ai artifact.
+
+No dependencies: a small Markdown subset (headings, lists, code fences, images, links, bold, inline code, quotes,
+paragraphs). Screenshots referenced as `screenshots/x.png` are inlined as data: URIs so the page is one file
+(artifact pages cannot load remote images). Over the inline budget, images stay as relative paths and the
+screenshots are copied next to the page, to publish as several files.
+"""
+from __future__ import annotations
+
+import base64
+import html
+import re
+import shutil
+from pathlib import Path
+
+INLINE_BUDGET = 12 * 1024 * 1024  # artifact pages cap at 16 MiB
+
+CSS = """
+:root{--bg:#fbfaf8;--fg:#1f1d1a;--mut:#6b665e;--line:#e6e2dc;--code:#f2efea;--ok:#1d7a46;--bad:#b42318;--warn:#9a6700}
+@media (prefers-color-scheme:dark){:root{--bg:#1b1a18;--fg:#ece9e4;--mut:#a39d94;--line:#34312d;--code:#26241f;--ok:#4cc184;--bad:#f97066;--warn:#e3b341}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:920px;margin:0 auto;padding:32px 20px 64px}h1{font-size:1.7rem;line-height:1.25;margin:0 0 12px}
+h2{font-size:1.2rem;margin:36px 0 10px;padding-top:12px;border-top:1px solid var(--line)}h3{font-size:1.05rem;margin:24px 0 8px}
+p,li{overflow-wrap:anywhere}ul{padding-left:1.3em}code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.9em}
+pre{background:var(--code);padding:12px 14px;border-radius:8px;overflow:auto;font-size:.85rem;line-height:1.45}pre code{padding:0;background:none}
+blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);color:var(--mut)}
+figure{margin:0}img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;display:block;margin:10px 0 4px}
+.cap{color:var(--mut);font-size:.85rem;margin-bottom:18px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+a{color:inherit}
+"""
+
+
+def _inline(text: str, img_src) -> str:
+    out, pos = [], 0
+    for m in re.finditer(r"`([^`]+)`", text):
+        out.append(_inline_plain(text[pos:m.start()], img_src))
+        out.append(f"<code>{html.escape(m.group(1))}</code>")
+        pos = m.end()
+    out.append(_inline_plain(text[pos:], img_src))
+    return "".join(out)
+
+
+def _inline_plain(text: str, img_src) -> str:
+    t = html.escape(text, quote=False)
+
+    def img(m):
+        alt, src = m.group(1), html.unescape(m.group(2))
+        return f'<figure><img alt="{html.escape(alt)}" src="{img_src(src)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+
+    t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
+    t = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
+    for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
+        t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
+    return t
+
+
+def md_to_html(md: str, img_src=lambda s: html.escape(s)) -> str:
+    lines, out, i = md.splitlines(), [], 0
+    para: list[str] = []
+
+    def flush():
+        if para:
+            h = _inline(" ".join(para), img_src)
+            out.append(h if h.startswith("<figure>") else "<p>" + h + "</p>")
+            para.clear()
+
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+        if s.startswith("```"):
+            flush()
+            j = i + 1
+            buf = []
+            while j < len(lines) and not lines[j].strip().startswith("```"):
+                buf.append(lines[j])
+                j += 1
+            out.append("<pre><code>" + html.escape("\n".join(buf)) + "</code></pre>")
+            i = j + 1
+            continue
+        m = re.match(r"^(#{1,4})\s+(.*)", s)
+        if m:
+            flush()
+            n = len(m.group(1))
+            out.append(f"<h{n}>{_inline(m.group(2), img_src)}</h{n}>")
+        elif re.match(r"^[-*]\s+", s) or re.match(r"^\d+\.\s+", s):
+            flush()
+            ordered = bool(re.match(r"^\d+\.", s))
+            tag = "ol" if ordered else "ul"
+            items = []
+            while i < len(lines) and (re.match(r"^\s*[-*]\s+", lines[i]) or re.match(r"^\s*\d+\.\s+", lines[i])):
+                items.append("<li>" + _inline(re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", lines[i]), img_src) + "</li>")
+                i += 1
+            out.append(f"<{tag}>" + "".join(items) + f"</{tag}>")
+            continue
+        elif s.startswith(">"):
+            flush()
+            out.append("<blockquote>" + _inline(s.lstrip("> "), img_src) + "</blockquote>")
+        elif not s:
+            flush()
+        else:
+            para.append(s)
+        i += 1
+    flush()
+    return "\n".join(out)
+
+
+def build_html(task_dir: Path, title: str) -> tuple[Path, list[Path]]:
+    """Write <task>/publish/index.html. Returns (index, extra files to publish alongside it)."""
+    report = (task_dir / "report.md").read_text(encoding="utf-8")
+    pub = task_dir / "publish"
+    pub.mkdir(exist_ok=True)
+    shots = sorted((task_dir / "screenshots").glob("*.png")) if (task_dir / "screenshots").exists() else []
+    inline = sum(p.stat().st_size for p in shots) * 4 // 3 < INLINE_BUDGET
+    extra: list[Path] = []
+
+    def img_src(src: str) -> str:
+        p = task_dir / src
+        if not p.is_file():
+            return html.escape(src)
+        if inline:
+            return "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
+        dest = pub / "screenshots" / p.name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copy2(p, dest)
+        extra.append(dest)
+        return html.escape("screenshots/" + p.name)
+
+    body = md_to_html(report, img_src)
+    doc = ("<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+           f"<title>{html.escape(title)}</title><style>{CSS}</style></head>"
+           f"<body><main>\n{body}\n</main></body></html>\n")
+    index = pub / "index.html"
+    index.write_text(doc, encoding="utf-8")
+    return index, extra

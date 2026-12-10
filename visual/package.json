@@ -1,0 +1,12 @@
+{
+  "name": "agentic-dev-visual",
+  "private": true,
+  "type": "module",
+  "description": "Playwright capture helper for agentic-dev Visual QA",
+  "scripts": {
+    "shot": "node shot.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.62.1"
+  }
+}

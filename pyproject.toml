@@ -1,0 +1,19 @@
+[project]
+name = "agentic-dev"
+version = "0.1.0"
+description = "Agentic coding framework on top of Hermes Agent: discovery, task state machine, quality gates, security, visual QA, artifacts"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agentic-dev = "agentic_dev.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["agentic_dev"]
+
+[dependency-groups]
+dev = ["pytest>=8"]

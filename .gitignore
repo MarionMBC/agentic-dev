@@ -1,0 +1,9 @@
+__pycache__/
+*.egg-info/
+visual/node_modules/
+.venv/
+build/
+dist/
+.agent/
+.pytest_cache/
+uv.lock

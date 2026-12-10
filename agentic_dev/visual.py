@@ -1,0 +1,97 @@
+"""Visual QA driver: optionally start the dev server, capture evidence with Playwright, tear down."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+from .util import redact
+
+ANSI = re.compile(r"\[[0-9;]*[A-Za-z]")
+VISUAL_DIR = Path(os.environ.get("AGENTIC_DEV_VISUAL_DIR") or Path(__file__).resolve().parent.parent / "visual")
+
+
+def _reachable(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:  # noqa: S310 - local dev URL
+            return r.status < 500
+    except Exception as e:
+        return getattr(e, "code", 0) and e.code < 500
+
+
+def _kill_tree(p: subprocess.Popen) -> None:
+    if p.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    else:
+        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+
+
+def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
+            dev_command: str | None = None, start: bool = False, ready_timeout: int = 120, full: bool = False,
+            selector: str | None = None) -> dict:
+    server = None
+    log_path = out_dir / f"{label}-devserver.log"
+    info: dict = {"label": label, "started_server": False}
+    try:
+        if start and dev_command and url and _reachable(url):
+            # something already answers there: may be ANOTHER app on the same port — say so in the evidence
+            info["warning"] = f"{url} ya respondía antes de arrancar: se usó el servidor existente (confirmar que es esta app)"
+        if start and dev_command and (not url or not _reachable(url)):
+            logf = open(log_path, "w", encoding="utf-8", errors="replace")
+            kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+            server = subprocess.Popen(dev_command, cwd=root, shell=True, stdout=logf, stderr=subprocess.STDOUT,
+                                      env={**os.environ, "BROWSER": "none", "CI": "1"}, **kw)
+            info["started_server"] = True
+            deadline = time.time() + ready_timeout
+            while time.time() < deadline:
+                if not url:  # learn URL from the dev server log (Vite/Next/CRA/Angular print it)
+                    txt = ANSI.sub("", log_path.read_text(encoding="utf-8", errors="replace"))
+                    m = re.search(r"https?://(localhost|127\.0\.0\.1|\[::1\]):\d+[^\s\x1b]*", txt)
+                    if m:
+                        url = m.group(0).rstrip("/")
+                if url and _reachable(url):
+                    break
+                if server.poll() is not None:
+                    break
+                time.sleep(1.5)
+        if not url or not _reachable(url):
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:] if log_path.exists() else ""
+            return {**info, "ok": False, "error": f"app no alcanzable ({url or 'URL desconocida'})", "server_log_tail": redact(tail)}
+        cmd = ["node", str(VISUAL_DIR / "shot.mjs"), "--url", url, "--out", str(out_dir), "--label", label,
+               "--paths", ",".join(paths), "--viewports", ",".join(viewports)]
+        if full:
+            cmd.append("--full")
+        if selector:
+            cmd += ["--selector", selector]
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        try:
+            summary = json.loads(p.stdout.strip().splitlines()[-1])
+        except Exception:
+            summary = {"ok": False, "error": redact((p.stdout + p.stderr)[-1500:])}
+        return {**info, "url": url, **summary}
+    finally:
+        if server:
+            _kill_tree(server)
+
+
+def visual_markdown(results: list[dict]) -> str:
+    lines = ["# Visual QA", ""]
+    for r in results:
+        lines += [f"## {r['label']} — {'OK' if r.get('ok') else 'CON PROBLEMAS'}", "", f"URL: `{r.get('url', '-')}`", ""]
+        if r.get("error"):
+            lines += [f"Error: {r['error']}", ""]
+        if r.get("pages"):
+            lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | Screenshot |", "|---|---|---|---|---|---|---|---|"]
+            for pg in r["pages"]:
+                lines.append(f"| {pg['vp']} | {pg['path']} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
+                             f"{pg['httpErrors']} | {pg['overflow']} | {pg.get('shot') or pg.get('navErr')} |")
+            lines.append("")
+    lines += ["Detalle completo (mensajes de consola, requests fallidas) en `screenshots/*-visual-report.json`.", ""]
+    return "\n".join(lines)

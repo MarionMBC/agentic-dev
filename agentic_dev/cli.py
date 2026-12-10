@@ -477,9 +477,14 @@ def cmd_security(a) -> int:
     if a.task and not getattr(a, "full", False):
         st = taskstate.load(root, a.task)
         baseline = st.get("git_base")
+    try:
+        exclude = security.validate_exclude(cfg.get("exclude"))
+    except ValueError as e:
+        print(f"config inválida: {e}")
+        return 2
     res = security.run_security(root, only=a.only.split(",") if a.only else cfg.get("scanners"),
                                 fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline,
-                                exclude=cfg.get("exclude"))
+                                exclude=exclude)
     md = security.security_markdown(res)
     td = _task_dir(root, a.task)
     dst = td if td else root / ".agent" / "reports"

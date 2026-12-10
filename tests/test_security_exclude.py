@@ -20,3 +20,24 @@ def test_sin_exclude_no_cambia_nada():
     r = _res()
     assert security.apply_exclude(r, None) == 0
     assert sum(len(s["findings"]) for s in r["scanners"].values()) == 4
+
+
+import pytest
+
+
+@pytest.mark.parametrize("bad", ["vendor/**", ["*"], ["**"], [""], ["./"], ["**/*"], [1]])
+def test_exclude_invalido_se_rechaza(bad):
+    with pytest.raises(ValueError):
+        security.validate_exclude(bad)
+
+
+def test_secretos_nunca_se_excluyen():
+    r = {"scanners": {"secrets": {"findings": [{"file": "vendor/x.js", "category": "secret", "severity": "high"}]}}}
+    assert security.apply_exclude(r, ["vendor/**"]) == 0
+    assert len(r["scanners"]["secrets"]["findings"]) == 1
+
+
+def test_rutas_windows_mayusculas_y_sin_ruta():
+    r = {"scanners": {"sast": {"findings": [{"file": "Vendor\\Lib\\x.js"}, {"file": ""}, {"file": "vendors_own/x.py"}]}}}
+    assert security.apply_exclude(r, ["vendor/**"]) == 1
+    assert [f["file"] for f in r["scanners"]["sast"]["findings"]] == ["", "vendors_own/x.py"]

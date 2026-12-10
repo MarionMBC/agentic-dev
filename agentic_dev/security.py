@@ -131,7 +131,7 @@ def scan_sast(root: Path, out: Path) -> dict:
                  "severity": ((f.get("extra", {}).get("metadata", {}) or {}).get("impact", "") or "").lower()
                  or sevmap.get(f.get("extra", {}).get("severity"), "unknown"),
                  "id": f.get("check_id", "").split(".")[-1], "title": redact(f.get("extra", {}).get("message", ""))[:200],
-                 "file": Path(f.get("path", "")).as_posix().replace(root.as_posix() + "/", ""), "line": f.get("start", {}).get("line")}
+                 "file": _rel(root, f.get("path", "")), "line": f.get("start", {}).get("line")}
                 for f in data.get("results", [])]
     ok = r["exit_code"] in (0, 1) and data
     return {"tool": "semgrep", "status": "ran" if ok else "error", "via": how, "findings": findings,
@@ -223,18 +223,39 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
     return new, changed
 
 
+_CATCH_ALL = {"", "*", "**", "/", "**/*", "*/**", "./", ".", "**/"}
+
+
+def validate_exclude(exclude) -> list[str]:
+    """`security.exclude` debe ser una lista de globs concretos. Un string suelto o un patrón que coincide
+    con todo ocultaría hallazgos propios: se rechaza con error en vez de aplicarse."""
+    if exclude in (None, []):
+        return []
+    if not isinstance(exclude, list) or not all(isinstance(p, str) for p in exclude):
+        raise ValueError("security.exclude debe ser una lista de strings (globs), p. ej. [\"vendor/**\"]")
+    bad = [p for p in exclude if p.strip().replace("\\", "/").lstrip("./") in _CATCH_ALL]
+    if bad:
+        raise ValueError(f"security.exclude: patrón demasiado amplio {bad}: excluiría todo el repo")
+    return [p.strip().replace("\\", "/").removeprefix("./") for p in exclude]
+
+
 def apply_exclude(results: dict, exclude: list[str] | None) -> int:
     """Quita hallazgos en rutas excluidas (código de terceros copiado tal cual: `security.exclude` en
-    .agent/config.json, globs estilo fnmatch, p. ej. `vendor/**`). Devuelve cuántos se quitaron; el reporte
-    los cuenta para que la exclusión quede visible."""
-    if not exclude:
+    .agent/config.json, globs estilo fnmatch, p. ej. `vendor/**`). Los SECRETOS nunca se excluyen: una clave
+    commiteada en vendor/ sigue siendo una fuga. Devuelve cuántos se quitaron (el reporte lo muestra)."""
+    pats = validate_exclude(exclude)
+    if not pats:
         return 0
     import fnmatch
-    pats = [p.replace("\\", "/") for p in exclude]
 
     def hit(f: dict) -> bool:
-        path = (f.get("path") or f.get("file") or "").replace("\\", "/")
-        return any(fnmatch.fnmatch(path, p) or path.startswith(p.rstrip("*").rstrip("/") + "/") for p in pats)
+        if f.get("category") == "secret":
+            return False
+        path = (f.get("path") or f.get("file") or "").replace("\\", "/").removeprefix("./").lower()
+        if not path:
+            return False
+        return any(fnmatch.fnmatchcase(path, p.lower()) or path.startswith(p.lower().rstrip("*").rstrip("/") + "/")
+                   for p in pats)
 
     removed = 0
     for sc in results["scanners"].values():

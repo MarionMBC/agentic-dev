@@ -153,7 +153,7 @@ def scan_config(root: Path, out: Path) -> dict:
     for res in data.get("Results", []) or []:
         for m in res.get("Misconfigurations", []) or []:
             findings.append({"tool": "trivy", "category": "config", "severity": (m.get("Severity") or "unknown").lower(),
-                             "id": m.get("ID"), "title": m.get("Title"), "file": res.get("Target"),
+                             "id": m.get("ID"), "title": m.get("Title"), "file": _rel(root, res.get("Target")),
                              "line": (m.get("CauseMetadata") or {}).get("StartLine")})
     ok = r["exit_code"] == 0
     return {"tool": "trivy", "status": "ran" if ok else "error", "via": how, "findings": findings,
@@ -242,21 +242,32 @@ def validate_exclude(exclude) -> list[str]:
         segs = [x for x in p.split("/") if x]
         while segs and segs[0] == "**":
             segs = segs[1:]
-        if not segs or _WILD.search(segs[0]):
+        if not segs or _WILD.search(segs[0]) or segs[0] in (".", "..") or ":" in segs[0] or ".." in segs:
             raise ValueError(f"security.exclude: {raw!r} no se ancla en una carpeta o archivo literal "
                              "(p. ej. 'vendor/**' o '**/node_modules/**'): excluiría demasiado")
-        out.append(p)
+        collapsed = []
+        for x in [y for y in p.split("/") if y]:
+            if not (x == "**" and collapsed and collapsed[-1] == "**"):
+                collapsed.append(x)
+        out.append("/".join(collapsed))
     return out
 
 
 def _glob_match(path_segs: list[str], pat_segs: list[str]) -> bool:
-    """Glob por segmentos: `*`/`?`/`[..]` dentro de un segmento (no cruzan `/`), `**` = cero o más segmentos."""
+    """Glob por segmentos: `*`/`?`/`[..]` dentro de un segmento (no cruzan `/`), `**` = cero o más segmentos.
+    Programación dinámica sobre índices: O(len(path) * len(pat)), sin backtracking exponencial."""
     import fnmatch
-    if not pat_segs:
-        return not path_segs
-    if pat_segs[0] == "**":
-        return any(_glob_match(path_segs[i:], pat_segs[1:]) for i in range(len(path_segs) + 1))
-    return bool(path_segs) and fnmatch.fnmatchcase(path_segs[0], pat_segs[0]) and _glob_match(path_segs[1:], pat_segs[1:])
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def m(i: int, j: int) -> bool:
+        if j == len(pat_segs):
+            return i == len(path_segs)
+        if pat_segs[j] == "**":
+            return m(i, j + 1) or (i < len(path_segs) and m(i + 1, j))
+        return i < len(path_segs) and fnmatch.fnmatchcase(path_segs[i], pat_segs[j]) and m(i + 1, j + 1)
+
+    return m(0, 0)
 
 
 def _excluded(path: str, pat: str) -> bool:

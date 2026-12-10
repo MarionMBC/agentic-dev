@@ -51,3 +51,19 @@ def test_glob_por_segmentos():
     n = security.apply_exclude(r, ["vendor/a.js", "**/node_modules/**", "third_party/*.js"])
     left = [f["file"] for f in r["scanners"]["sast"]["findings"]]
     assert n == 4 and left == ["vendors_own/x.py", "third_party/sub/y.js", "src/main.py"]
+
+
+@pytest.mark.parametrize("bad", [["."], [".."], ["../**"], ["a/../**"], ["c:/**"]])
+def test_patrones_que_no_coinciden_nunca_se_rechazan(bad):
+    with pytest.raises(ValueError):
+        security.validate_exclude(bad)
+
+
+def test_glob_muchos_dobles_asteriscos_es_rapido():
+    import time
+    pat = "vendor/" + "**/c/" * 10 + "zz"
+    path = "vendor/" + "/".join(["c"] * 30) + "/x"
+    t = time.perf_counter()
+    r = {"scanners": {"sast": {"findings": [{"file": path}] * 50}}}
+    assert security.apply_exclude(r, [pat, "vendor/" + "**/" * 10 + "zz"]) == 0
+    assert time.perf_counter() - t < 1

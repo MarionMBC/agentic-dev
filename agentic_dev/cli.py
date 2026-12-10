@@ -77,7 +77,7 @@ def cmd_init(a) -> int:
     print(f"  trust .agents/skills: {trust_project(root)}")
     if a.security_baseline:
         print("▶ security baseline")
-        sec = security.run_security(root)
+        sec = security.run_security(root, exclude=security.validate_exclude((gates.load_config(root).get("security") or {}).get("exclude")))
         (root / ".agent" / "reports" / "security-baseline.md").write_text(security.security_markdown(sec), encoding="utf-8")
         print(f"  estado: {sec['status']} · {sec['counts']} · no ejecutados: {sec['not_run'] or '-'}")
     print("✓ listo. Siguiente: `hermes -s agentic-orchestrator` en el repo, o `agentic-dev run \"<pedido>\"`.")

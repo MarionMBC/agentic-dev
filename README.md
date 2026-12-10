@@ -140,7 +140,7 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev task new "título" --request "..." [--ui]` | Crea `TASK-NNN` |
 | `agentic-dev task advance\|fail\|retest\|skip\|resume\|status T` | Transiciones de estado (exit 2 = FIX, 3 = BLOCKED, 4 = transición inválida) |
 | `agentic-dev gates [--task T] [--only build,test]` | Ejecuta build, lint, typecheck, format, test y e2e |
-| `agentic-dev security [--task T] [--only secrets,deps,sast,config]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) |
+| `agentic-dev security [--task T] [--only secrets,deps,sast,config]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (el reporte muestra cuántos hallazgos se excluyeron) |
 | `agentic-dev visual --task T --label before\|after --start [--paths /a,/b]` | Screenshots y reporte de consola y red |
 | `agentic-dev artifact build T` | Genera `report.md` |
 | `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |

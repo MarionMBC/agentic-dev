@@ -108,7 +108,8 @@ def scan_deps(root: Path, out: Path) -> dict:
                 if sev == "unknown" and isinstance(dbsev, str):
                     sev = {"moderate": "medium"}.get(dbsev.lower(), dbsev.lower())
                 findings.append({"tool": "osv-scanner", "category": "dependency", "severity": sev, "id": v.get("id"),
-                                 "title": f"{name}@{ver}: {v.get('summary') or v.get('id')}", "file": Path(src).name, "line": None})
+                                 "title": f"{name}@{ver}: {v.get('summary') or v.get('id')}", "file": Path(src).name,
+                                 "path": _rel(root, src), "line": None})
     ok = r["exit_code"] in (0, 1, 128)  # 128 = no packages found
     return {"tool": "osv-scanner", "status": "ran" if ok else "error", "via": how, "findings": findings,
             "error": None if ok else r["output_tail"]}
@@ -206,6 +207,7 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(blob.stdout)
         base_res = run_security(tmp, only=only, fail_on=fail_on)
+        apply_exclude(base_res, (res.get("excluded") or {}).get("patterns"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     pool: dict[tuple, int] = {}
@@ -221,7 +223,29 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
     return new, changed
 
 
-def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high", baseline: str | None = None) -> dict:
+def apply_exclude(results: dict, exclude: list[str] | None) -> int:
+    """Quita hallazgos en rutas excluidas (código de terceros copiado tal cual: `security.exclude` en
+    .agent/config.json, globs estilo fnmatch, p. ej. `vendor/**`). Devuelve cuántos se quitaron; el reporte
+    los cuenta para que la exclusión quede visible."""
+    if not exclude:
+        return 0
+    import fnmatch
+    pats = [p.replace("\\", "/") for p in exclude]
+
+    def hit(f: dict) -> bool:
+        path = (f.get("path") or f.get("file") or "").replace("\\", "/")
+        return any(fnmatch.fnmatch(path, p) or path.startswith(p.rstrip("*").rstrip("/") + "/") for p in pats)
+
+    removed = 0
+    for sc in results["scanners"].values():
+        keep = [f for f in sc["findings"] if not hit(f)]
+        removed += len(sc["findings"]) - len(keep)
+        sc["findings"] = keep
+    return removed
+
+
+def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high", baseline: str | None = None,
+                 exclude: list[str] | None = None) -> dict:
     """Run the scanners. With `baseline` (a git ref, normally the task's base commit) only findings that are
     NEW in the files changed since that ref block: pre-existing debt (secrets in history, vulnerable
     lockfiles, third-party scripts) is still listed, but it doesn't send an unrelated task to FIX."""
@@ -235,6 +259,7 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
             results["scanners"][name] = fn(root, out)
         except Exception as e:  # a broken scanner must not look like a clean one
             results["scanners"][name] = {"tool": name, "status": "error", "error": str(e), "findings": []}
+    results["excluded"] = {"patterns": list(exclude or []), "findings": apply_exclude(results, exclude)}
     all_f = [f for s in results["scanners"].values() for f in s["findings"]]
     counts = {s: sum(1 for f in all_f if f["severity"] == s) for s in SEV_ORDER}
     threshold = SEV_ORDER[: SEV_ORDER.index(fail_on) + 1]
@@ -256,6 +281,8 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
 def security_markdown(res: dict) -> str:
     c = res["counts"]
     lines = ["# Security review (automático)", "", f"Ejecutado: {res['ran_at']} · umbral bloqueante: `{res['fail_on']}` · estado: **{res['status']}**", "",
+             *([f"Excluidos por `security.exclude` ({', '.join(res['excluded']['patterns'])}): "
+                f"{res['excluded']['findings']} hallazgos.", ""] if (res.get("excluded") or {}).get("patterns") else []),
              "| Scanner | Herramienta | Estado | Vía | Hallazgos |", "|---|---|---|---|---|"]
     for name, s in res["scanners"].items():
         lines.append(f"| {name} | {s['tool']} | {s['status']} | {s.get('via', '-')} | {len(s['findings'])} |")

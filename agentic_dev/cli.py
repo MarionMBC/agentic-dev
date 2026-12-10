@@ -478,7 +478,8 @@ def cmd_security(a) -> int:
         st = taskstate.load(root, a.task)
         baseline = st.get("git_base")
     res = security.run_security(root, only=a.only.split(",") if a.only else cfg.get("scanners"),
-                                fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline)
+                                fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline,
+                                exclude=cfg.get("exclude"))
     md = security.security_markdown(res)
     td = _task_dir(root, a.task)
     dst = td if td else root / ".agent" / "reports"

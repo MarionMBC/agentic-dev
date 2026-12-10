@@ -32,18 +32,18 @@ Al cerrar cualquier tarea (DONE o BLOCKED final), y cuando un mismo tipo de fric
 3. **Aplica** en rama propia del framework:
    ```
    cd <AGENTIC_DEV_HOME>
-   git switch -c self-improve/<fecha>-<slug> master
+   git switch -c self-improve/<fecha>-<slug> main
    # cambios + test
    uv run --with pytest --with pyyaml python -m pytest -q      # debe quedar verde
    git add <archivos explícitos> && git commit -m "feat(self-improve): <qué y por qué>"
-   git switch master && git merge --no-ff self-improve/<fecha>-<slug>
+   git switch main && git merge --no-ff self-improve/<fecha>-<slug> && git push origin main
    agentic-dev install-hermes                                   # solo si cambió el plugin o la lista de skills
    ```
-   Si los tests fallan y no lo resuelves en 2 intentos: `git switch master`, deja la rama sin mergear y anótalo.
+   Si los tests fallan y no lo resuelves en 2 intentos: `git switch main`, deja la rama sin mergear y anótalo.
 4. Cambios grandes (nuevo agente, cambio de la máquina de estados) → pídele el diseño a un worker Opus
    (`agentic-dev claude --model opus --label architect`) antes de tocar código.
 
 ## Límites (no negociables)
 - Nunca debilitar `HARD_DENY` del guard (borrar BD completa / repo, force-push a ramas protegidas, secretos) ni
   subir límites de reintento para "que pase". Nunca borrar tests para ponerlos en verde.
-- Una mejora por tarea. El historial de `master` del framework aparece en el panel como "auto-mejoras".
+- Una mejora por tarea. El historial de `main` del framework aparece en el panel como "auto-mejoras".

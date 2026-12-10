@@ -77,7 +77,7 @@ def cmd_init(a) -> int:
     print(f"  trust .agents/skills: {trust_project(root)}")
     if a.security_baseline:
         print("▶ security baseline")
-        sec = security.run_security(root)
+        sec = security.run_security(root, exclude=security.validate_exclude((gates.load_config(root).get("security") or {}).get("exclude")))
         (root / ".agent" / "reports" / "security-baseline.md").write_text(security.security_markdown(sec), encoding="utf-8")
         print(f"  estado: {sec['status']} · {sec['counts']} · no ejecutados: {sec['not_run'] or '-'}")
     print("✓ listo. Siguiente: `hermes -s agentic-orchestrator` en el repo, o `agentic-dev run \"<pedido>\"`.")
@@ -477,8 +477,14 @@ def cmd_security(a) -> int:
     if a.task and not getattr(a, "full", False):
         st = taskstate.load(root, a.task)
         baseline = st.get("git_base")
+    try:
+        exclude = security.validate_exclude(cfg.get("exclude"))
+    except ValueError as e:
+        print(f"config inválida: {e}")
+        return 2
     res = security.run_security(root, only=a.only.split(",") if a.only else cfg.get("scanners"),
-                                fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline)
+                                fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline,
+                                exclude=exclude)
     md = security.security_markdown(res)
     td = _task_dir(root, a.task)
     dst = td if td else root / ".agent" / "reports"

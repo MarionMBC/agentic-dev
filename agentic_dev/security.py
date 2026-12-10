@@ -6,6 +6,7 @@ as NOT RUN (never as clean). Findings are normalized; secret values are never st
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -108,7 +109,8 @@ def scan_deps(root: Path, out: Path) -> dict:
                 if sev == "unknown" and isinstance(dbsev, str):
                     sev = {"moderate": "medium"}.get(dbsev.lower(), dbsev.lower())
                 findings.append({"tool": "osv-scanner", "category": "dependency", "severity": sev, "id": v.get("id"),
-                                 "title": f"{name}@{ver}: {v.get('summary') or v.get('id')}", "file": Path(src).name, "line": None})
+                                 "title": f"{name}@{ver}: {v.get('summary') or v.get('id')}", "file": Path(src).name,
+                                 "path": _rel(root, src), "line": None})
     ok = r["exit_code"] in (0, 1, 128)  # 128 = no packages found
     return {"tool": "osv-scanner", "status": "ran" if ok else "error", "via": how, "findings": findings,
             "error": None if ok else r["output_tail"]}
@@ -130,7 +132,7 @@ def scan_sast(root: Path, out: Path) -> dict:
                  "severity": ((f.get("extra", {}).get("metadata", {}) or {}).get("impact", "") or "").lower()
                  or sevmap.get(f.get("extra", {}).get("severity"), "unknown"),
                  "id": f.get("check_id", "").split(".")[-1], "title": redact(f.get("extra", {}).get("message", ""))[:200],
-                 "file": Path(f.get("path", "")).as_posix().replace(root.as_posix() + "/", ""), "line": f.get("start", {}).get("line")}
+                 "file": _rel(root, f.get("path", "")), "line": f.get("start", {}).get("line")}
                 for f in data.get("results", [])]
     ok = r["exit_code"] in (0, 1) and data
     return {"tool": "semgrep", "status": "ran" if ok else "error", "via": how, "findings": findings,
@@ -151,7 +153,7 @@ def scan_config(root: Path, out: Path) -> dict:
     for res in data.get("Results", []) or []:
         for m in res.get("Misconfigurations", []) or []:
             findings.append({"tool": "trivy", "category": "config", "severity": (m.get("Severity") or "unknown").lower(),
-                             "id": m.get("ID"), "title": m.get("Title"), "file": res.get("Target"),
+                             "id": m.get("ID"), "title": m.get("Title"), "file": _rel(root, res.get("Target")),
                              "line": (m.get("CauseMetadata") or {}).get("StartLine")})
     ok = r["exit_code"] == 0
     return {"tool": "trivy", "status": "ran" if ok else "error", "via": how, "findings": findings,
@@ -206,6 +208,7 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(blob.stdout)
         base_res = run_security(tmp, only=only, fail_on=fail_on)
+        apply_exclude(base_res, (res.get("excluded") or {}).get("patterns"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     pool: dict[tuple, int] = {}
@@ -221,7 +224,82 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
     return new, changed
 
 
-def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high", baseline: str | None = None) -> dict:
+_WILD = re.compile(r"[*?\[]")
+
+
+def validate_exclude(exclude) -> list[str]:
+    """`security.exclude`: lista de globs por segmentos (`vendor/**`, `**/node_modules/**`, `third_party/*.js`).
+    Cada patrón debe anclarse en un segmento LITERAL (el primero, o el que sigue a un `**/` inicial): así
+    ningún patrón puede excluir todo el repo (`*`, `**/**`, `?*`, `*.*` se rechazan). Un string suelto o un
+    patrón inválido es un error de config, no se aplica."""
+    if exclude in (None, []):
+        return []
+    if not isinstance(exclude, list) or not all(isinstance(p, str) for p in exclude):
+        raise ValueError("security.exclude debe ser una lista de strings (globs), p. ej. [\"vendor/**\"]")
+    out = []
+    for raw in exclude:
+        p = raw.strip().replace("\\", "/").removeprefix("./").strip("/")
+        segs = [x for x in p.split("/") if x]
+        while segs and segs[0] == "**":
+            segs = segs[1:]
+        if not segs or _WILD.search(segs[0]) or segs[0] in (".", "..") or ":" in segs[0] or ".." in segs:
+            raise ValueError(f"security.exclude: {raw!r} no se ancla en una carpeta o archivo literal "
+                             "(p. ej. 'vendor/**' o '**/node_modules/**'): excluiría demasiado")
+        collapsed = []
+        for x in [y for y in p.split("/") if y]:
+            if not (x == "**" and collapsed and collapsed[-1] == "**"):
+                collapsed.append(x)
+        out.append("/".join(collapsed))
+    return out
+
+
+def _glob_match(path_segs: list[str], pat_segs: list[str]) -> bool:
+    """Glob por segmentos: `*`/`?`/`[..]` dentro de un segmento (no cruzan `/`), `**` = cero o más segmentos.
+    Programación dinámica sobre índices: O(len(path) * len(pat)), sin backtracking exponencial."""
+    import fnmatch
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def m(i: int, j: int) -> bool:
+        if j == len(pat_segs):
+            return i == len(path_segs)
+        if pat_segs[j] == "**":
+            return m(i, j + 1) or (i < len(path_segs) and m(i + 1, j))
+        return i < len(path_segs) and fnmatch.fnmatchcase(path_segs[i], pat_segs[j]) and m(i + 1, j + 1)
+
+    return m(0, 0)
+
+
+def _excluded(path: str, pat: str) -> bool:
+    ps = [x for x in path.lower().split("/") if x]
+    pt = [x for x in pat.lower().split("/") if x]
+    # un patrón sin comodín final excluye también todo lo que cuelga de esa carpeta
+    return _glob_match(ps, pt) or (pt[-1] != "**" and _glob_match(ps, [*pt, "**"]))
+
+
+def apply_exclude(results: dict, exclude: list[str] | None) -> int:
+    """Quita hallazgos en rutas excluidas (código de terceros copiado tal cual). Los SECRETOS nunca se excluyen:
+    una clave commiteada en vendor/ sigue siendo una fuga. Devuelve cuántos se quitaron (el reporte lo muestra)."""
+    pats = validate_exclude(exclude)
+    if not pats:
+        return 0
+
+    def hit(f: dict) -> bool:
+        if f.get("category") == "secret":
+            return False
+        path = (f.get("path") or f.get("file") or "").replace("\\", "/").removeprefix("./")
+        return bool(path) and any(_excluded(path, p) for p in pats)
+
+    removed = 0
+    for sc in results["scanners"].values():
+        keep = [f for f in sc["findings"] if not hit(f)]
+        removed += len(sc["findings"]) - len(keep)
+        sc["findings"] = keep
+    return removed
+
+
+def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high", baseline: str | None = None,
+                 exclude: list[str] | None = None) -> dict:
     """Run the scanners. With `baseline` (a git ref, normally the task's base commit) only findings that are
     NEW in the files changed since that ref block: pre-existing debt (secrets in history, vulnerable
     lockfiles, third-party scripts) is still listed, but it doesn't send an unrelated task to FIX."""
@@ -235,6 +313,7 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
             results["scanners"][name] = fn(root, out)
         except Exception as e:  # a broken scanner must not look like a clean one
             results["scanners"][name] = {"tool": name, "status": "error", "error": str(e), "findings": []}
+    results["excluded"] = {"patterns": list(exclude or []), "findings": apply_exclude(results, exclude)}
     all_f = [f for s in results["scanners"].values() for f in s["findings"]]
     counts = {s: sum(1 for f in all_f if f["severity"] == s) for s in SEV_ORDER}
     threshold = SEV_ORDER[: SEV_ORDER.index(fail_on) + 1]
@@ -256,6 +335,8 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
 def security_markdown(res: dict) -> str:
     c = res["counts"]
     lines = ["# Security review (automático)", "", f"Ejecutado: {res['ran_at']} · umbral bloqueante: `{res['fail_on']}` · estado: **{res['status']}**", "",
+             *([f"Excluidos por `security.exclude` ({', '.join(res['excluded']['patterns'])}): "
+                f"{res['excluded']['findings']} hallazgos.", ""] if (res.get("excluded") or {}).get("patterns") else []),
              "| Scanner | Herramienta | Estado | Vía | Hallazgos |", "|---|---|---|---|---|"]
     for name, s in res["scanners"].items():
         lines.append(f"| {name} | {s['tool']} | {s['status']} | {s.get('via', '-')} | {len(s['findings'])} |")

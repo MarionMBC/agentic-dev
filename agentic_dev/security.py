@@ -6,6 +6,7 @@ as NOT RUN (never as clean). Findings are normalized; secret values are never st
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -223,39 +224,60 @@ def new_since(root: Path, base: str, res: dict, only: list[str] | None, fail_on:
     return new, changed
 
 
-_CATCH_ALL = {"", "*", "**", "/", "**/*", "*/**", "./", ".", "**/"}
+_WILD = re.compile(r"[*?\[]")
 
 
 def validate_exclude(exclude) -> list[str]:
-    """`security.exclude` debe ser una lista de globs concretos. Un string suelto o un patrón que coincide
-    con todo ocultaría hallazgos propios: se rechaza con error en vez de aplicarse."""
+    """`security.exclude`: lista de globs por segmentos (`vendor/**`, `**/node_modules/**`, `third_party/*.js`).
+    Cada patrón debe anclarse en un segmento LITERAL (el primero, o el que sigue a un `**/` inicial): así
+    ningún patrón puede excluir todo el repo (`*`, `**/**`, `?*`, `*.*` se rechazan). Un string suelto o un
+    patrón inválido es un error de config, no se aplica."""
     if exclude in (None, []):
         return []
     if not isinstance(exclude, list) or not all(isinstance(p, str) for p in exclude):
         raise ValueError("security.exclude debe ser una lista de strings (globs), p. ej. [\"vendor/**\"]")
-    bad = [p for p in exclude if p.strip().replace("\\", "/").lstrip("./") in _CATCH_ALL]
-    if bad:
-        raise ValueError(f"security.exclude: patrón demasiado amplio {bad}: excluiría todo el repo")
-    return [p.strip().replace("\\", "/").removeprefix("./") for p in exclude]
+    out = []
+    for raw in exclude:
+        p = raw.strip().replace("\\", "/").removeprefix("./").strip("/")
+        segs = [x for x in p.split("/") if x]
+        while segs and segs[0] == "**":
+            segs = segs[1:]
+        if not segs or _WILD.search(segs[0]):
+            raise ValueError(f"security.exclude: {raw!r} no se ancla en una carpeta o archivo literal "
+                             "(p. ej. 'vendor/**' o '**/node_modules/**'): excluiría demasiado")
+        out.append(p)
+    return out
+
+
+def _glob_match(path_segs: list[str], pat_segs: list[str]) -> bool:
+    """Glob por segmentos: `*`/`?`/`[..]` dentro de un segmento (no cruzan `/`), `**` = cero o más segmentos."""
+    import fnmatch
+    if not pat_segs:
+        return not path_segs
+    if pat_segs[0] == "**":
+        return any(_glob_match(path_segs[i:], pat_segs[1:]) for i in range(len(path_segs) + 1))
+    return bool(path_segs) and fnmatch.fnmatchcase(path_segs[0], pat_segs[0]) and _glob_match(path_segs[1:], pat_segs[1:])
+
+
+def _excluded(path: str, pat: str) -> bool:
+    ps = [x for x in path.lower().split("/") if x]
+    pt = [x for x in pat.lower().split("/") if x]
+    # un patrón sin comodín final excluye también todo lo que cuelga de esa carpeta
+    return _glob_match(ps, pt) or (pt[-1] != "**" and _glob_match(ps, [*pt, "**"]))
 
 
 def apply_exclude(results: dict, exclude: list[str] | None) -> int:
-    """Quita hallazgos en rutas excluidas (código de terceros copiado tal cual: `security.exclude` en
-    .agent/config.json, globs estilo fnmatch, p. ej. `vendor/**`). Los SECRETOS nunca se excluyen: una clave
-    commiteada en vendor/ sigue siendo una fuga. Devuelve cuántos se quitaron (el reporte lo muestra)."""
+    """Quita hallazgos en rutas excluidas (código de terceros copiado tal cual). Los SECRETOS nunca se excluyen:
+    una clave commiteada en vendor/ sigue siendo una fuga. Devuelve cuántos se quitaron (el reporte lo muestra)."""
     pats = validate_exclude(exclude)
     if not pats:
         return 0
-    import fnmatch
 
     def hit(f: dict) -> bool:
         if f.get("category") == "secret":
             return False
-        path = (f.get("path") or f.get("file") or "").replace("\\", "/").removeprefix("./").lower()
-        if not path:
-            return False
-        return any(fnmatch.fnmatchcase(path, p.lower()) or path.startswith(p.lower().rstrip("*").rstrip("/") + "/")
-                   for p in pats)
+        path = (f.get("path") or f.get("file") or "").replace("\\", "/").removeprefix("./")
+        return bool(path) and any(_excluded(path, p) for p in pats)
 
     removed = 0
     for sc in results["scanners"].values():

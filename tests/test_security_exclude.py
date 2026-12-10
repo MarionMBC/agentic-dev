@@ -25,7 +25,8 @@ def test_sin_exclude_no_cambia_nada():
 import pytest
 
 
-@pytest.mark.parametrize("bad", ["vendor/**", ["*"], ["**"], [""], ["./"], ["**/*"], [1]])
+@pytest.mark.parametrize("bad", ["vendor/**", ["*"], ["**"], [""], ["./"], ["**/*"], [1], ["**/**"], ["***"],
+                                 ["?*"], ["*/*"], ["*.*"], ["[a-z]*"], ["**/*.py"]])
 def test_exclude_invalido_se_rechaza(bad):
     with pytest.raises(ValueError):
         security.validate_exclude(bad)
@@ -41,3 +42,12 @@ def test_rutas_windows_mayusculas_y_sin_ruta():
     r = {"scanners": {"sast": {"findings": [{"file": "Vendor\\Lib\\x.js"}, {"file": ""}, {"file": "vendors_own/x.py"}]}}}
     assert security.apply_exclude(r, ["vendor/**"]) == 1
     assert [f["file"] for f in r["scanners"]["sast"]["findings"]] == ["", "vendors_own/x.py"]
+
+
+def test_glob_por_segmentos():
+    r = {"scanners": {"sast": {"findings": [{"file": f} for f in
+         ["vendor/a.js", "vendors_own/x.py", "pkg/node_modules/m/i.js", "node_modules/n.js", "third_party/x.js",
+          "third_party/sub/y.js", "src/main.py"]]}}}
+    n = security.apply_exclude(r, ["vendor/a.js", "**/node_modules/**", "third_party/*.js"])
+    left = [f["file"] for f in r["scanners"]["sast"]["findings"]]
+    assert n == 4 and left == ["vendors_own/x.py", "third_party/sub/y.js", "src/main.py"]

@@ -31,8 +31,8 @@ CLAUDE_PROFILE_DIR = claude_profile_dir()  # = alias claudecp
 
 MODELS = {
     "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5",
-    "haiku": "claude-haiku-4-5-20251001",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
 }
 DEFAULT_MODEL = "opus"
 
@@ -117,7 +117,25 @@ def _settings_file() -> Path:
     return f
 
 
-def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: list[str] | None = None) -> list[str]:
+# V2: veredicto estructurado para roles que juzgan (review, security, visual-qa). `claude -p --json-schema` valida la
+# salida contra el schema y la entrega en `structured_output`: el orquestador ya no interpreta texto libre.
+VERDICT_SCHEMA = {
+    "type": "object",
+    "required": ["verdict", "summary", "findings"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+        "summary": {"type": "string"},
+        "findings": {"type": "array", "items": {
+            "type": "object", "required": ["severity", "file", "issue"],
+            "properties": {"severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+                           "file": {"type": "string"}, "line": {"type": ["integer", "null"]},
+                           "issue": {"type": "string"}, "fix": {"type": "string"}}}},
+    },
+}
+
+
+def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: list[str] | None = None,
+                  verdict: bool = False, max_budget_usd: float | None = None) -> list[str]:
     exe = which("claude")
     if not exe:
         raise WorkerError("`claude` no está en PATH")
@@ -127,6 +145,10 @@ def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: li
            "--append-system-prompt", AUTONOMY_PROMPT, "--settings", str(_settings_file())]
     if max_turns:
         cmd += ["--max-turns", str(max_turns)]
+    if verdict:
+        cmd += ["--json-schema", json.dumps(VERDICT_SCHEMA, separators=(",", ":"))]
+    if max_budget_usd:
+        cmd += ["--max-budget-usd", f"{max_budget_usd:g}"]
     for d in extra_dirs or []:
         cmd += ["--add-dir", d]
     return cmd
@@ -175,9 +197,10 @@ def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int) -> tup
 
 
 def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int | None = None,
-               timeout: int = 3600, task_dir: Path | None = None, label: str = "worker") -> dict:
+               timeout: int = 3600, task_dir: Path | None = None, label: str = "worker", verdict: bool = False,
+               max_budget_usd: float | None = None) -> dict:
     mid = resolve_model(model)
-    cmd = build_command(prompt, mid, max_turns)
+    cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
     env = worker_env(os.environ)
     start = time.time()
     code, out, err = _run(cmd, cwd, env, prompt, timeout)
@@ -187,7 +210,10 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         parsed = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
     except (json.JSONDecodeError, IndexError):
         parsed = {}
+    structured = parsed.get("structured_output") if verdict else None
     result_text = redact(str(parsed.get("result") or out or err))
+    if isinstance(structured, dict):
+        result_text = redact(json.dumps(structured, ensure_ascii=False, indent=2))
     rec = {"at": now_iso(), "cwd": str(cwd), "label": label, "model": mid, "exit_code": code,
            "is_error": bool(parsed.get("is_error")) or code != 0, "seconds": secs,
            "cost_usd": parsed.get("total_cost_usd"), "turns": parsed.get("num_turns"),
@@ -202,6 +228,13 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
             f"costo {rec['cost_usd']}\n- sesión: `{rec['session_id']}`\n\n## Encargo\n\n{redact(prompt)}\n\n## Resultado\n\n{result_text}\n",
             encoding="utf-8")
     rec["result"] = result_text
+    if verdict:
+        rec["verdict"] = structured.get("verdict") if isinstance(structured, dict) else None
+        if task_dir and isinstance(structured, dict):
+            (task_dir / f"verdict-{label}.json").write_text(json.dumps(structured, ensure_ascii=False, indent=2),
+                                                           encoding="utf-8")
+        if rec["verdict"] is None:
+            rec["is_error"] = True  # sin veredicto válido no hay PASS implícito
     if code != 0 and not parsed:
         rec["stderr"] = redact(err[-2000:])
     return rec

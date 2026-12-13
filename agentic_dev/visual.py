@@ -35,7 +35,7 @@ def _kill_tree(p: subprocess.Popen) -> None:
 
 def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
             dev_command: str | None = None, start: bool = False, ready_timeout: int = 120, full: bool = False,
-            selector: str | None = None) -> dict:
+            selector: str | None = None, a11y: str = "report") -> dict:
     server = None
     log_path = out_dir / f"{label}-devserver.log"
     info: dict = {"label": label, "started_server": False}
@@ -70,6 +70,8 @@ def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[
             cmd.append("--full")
         if selector:
             cmd += ["--selector", selector]
+        if a11y in ("report", "strict", "off"):
+            cmd += ["--a11y", a11y]
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         try:
             summary = json.loads(p.stdout.strip().splitlines()[-1])
@@ -88,10 +90,13 @@ def visual_markdown(results: list[dict]) -> str:
         if r.get("error"):
             lines += [f"Error: {r['error']}", ""]
         if r.get("pages"):
-            lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | Screenshot |", "|---|---|---|---|---|---|---|---|"]
+            lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | A11y graves/total | Screenshot |",
+                      "|---|---|---|---|---|---|---|---|---|"]
             for pg in r["pages"]:
                 lines.append(f"| {pg['vp']} | {pg['path']} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
-                             f"{pg['httpErrors']} | {pg['overflow']} | {pg.get('shot') or pg.get('navErr')} |")
+                             f"{pg['httpErrors']} | {pg['overflow']} | {pg.get('a11ySerious', '-')}/{pg.get('a11yTotal', '-')} | "
+                             f"{pg.get('shot') or pg.get('navErr')} |")
             lines.append("")
-    lines += ["Detalle completo (mensajes de consola, requests fallidas) en `screenshots/*-visual-report.json`.", ""]
+    lines += ["Detalle completo (mensajes de consola, requests fallidas, violaciones axe-core WCAG 2.1 AA) en "
+              "`screenshots/*-visual-report.json`. A11y: `visual.a11y` = report (defecto) | strict (graves bloquean) | off.", ""]
     return "\n".join(lines)

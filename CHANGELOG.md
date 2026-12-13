@@ -1,0 +1,35 @@
+# Changelog
+
+## 2.0.0 — 2026-12-13
+
+V1.0 queda congelada en el tag `v1.0.0` (worktree `~/agentic-dev-v1`, CLI `agentic-dev-v1`, comando Claude Code
+`/agentic-dev-v1`). El formato de `.agent/` no cambia: una tarea empezada en V1 sigue en V2 y viceversa.
+
+### Reglas que pasan del prompt al código (Claude Code)
+- `agentic-dev cc-hook pretool`: hook PreToolUse de la sesión orquestadora con el mismo `hard_deny` que el guard de
+  Hermes y los workers (antes solo los workers lo tenían).
+- `agentic-dev cc-hook stop`: hook Stop que no deja cerrar el turno con tareas tocadas en la sesión fuera de
+  DONE/BLOCKED o sin artifact publicado (acotado a 3 avisos por sesión).
+- Hook de autonomía (`claude/hooks/agentic-autonomy.py`): se activa solo por mensajes del usuario (V1 escaneaba el
+  transcript completo y se activaba si una herramienta imprimía el marcador); distingue V1/V2 y guarda
+  `{"flow","since"}` en el flag de sesión.
+- `agentic-dev install-claude [--check]`: instala comandos, subagentes y hooks en `~/.claude` y `~/.claude-otros`,
+  idempotente, con backup `settings.json.bak-agentic-dev`.
+
+### Review y workers
+- Subagentes `agentic-reviewer` y `agentic-security-reviewer` (solo lectura, contexto limpio, veredicto JSON).
+- `agentic-dev claude --verdict`: salida validada por JSON Schema (`verdict`, `summary`, `findings[]`),
+  `verdict-<label>.json` en la tarea, exit 3 = FAIL; sin veredicto válido = error.
+- `--max-budget-usd` para acotar el gasto de un worker.
+- Modelos al día: `claude-sonnet-5-5`, `claude-haiku-5-5`.
+
+### Seguridad
+- Scanner `actions` (zizmor 1.33.1) sobre `.github/workflows`; se suma automáticamente a configs de V1.
+- Imágenes Docker de fallback fijadas por tag + digest (gitleaks 8.30.1, osv-scanner 2.7.1, semgrep 1.189.0,
+  trivy 0.77.0); gitleaks corre sin red.
+- CI: actions fijadas a checkout v7.0.1 / setup-python v7.1.0 por SHA, `persist-credentials: false`, job zizmor,
+  Dependabot (actions, npm, pip), matriz Python 3.11–3.14.
+
+### Calidad
+- Gates opcionales `deadcode` y `diff_coverage` (sin comando = skipped).
+- Visual QA: Playwright 1.66.0 + axe-core 4.14.1 (WCAG 2.1 AA) por captura; `visual.a11y` report|strict|off.

@@ -96,7 +96,7 @@ def scaffold(root: Path, disc: dict, skills_plan: dict, agents_md: bool = True) 
             cfg.setdefault("commands", {}).setdefault(k, v)
     else:
         cfg = {"version": 1, "created": now_iso(), "commands": disc["commands"],
-               "security": {"fail_on": "high", "scanners": ["secrets", "deps", "sast", "config"]},
+               "security": {"fail_on": "high", "scanners": ["secrets", "deps", "sast", "config", "actions"]},
                "visual": {"enabled": "web-frontend" in disc["app_kind"], "base_url": None, "dev_command": disc["commands"].get("dev"),
                           "paths": ["/"], "viewports": ["desktop", "mobile"]},
                "limits": {"TEST": 3, "REVIEW": 2, "SECURITY": 2, "VISUAL_QA": 2, "total_fix_cycles": 6, "same_error_repeats": 2},

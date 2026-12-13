@@ -10,7 +10,9 @@ from pathlib import Path
 
 from .util import now_iso, run
 
-GATE_ORDER = ["build", "lint", "typecheck", "format_check", "test", "e2e"]
+# V2: `deadcode` (knip / vulture / dart_code_linter) y `diff_coverage` (diff-cover sobre las líneas cambiadas) son
+# opcionales: sin comando en .agent/config.json quedan "skipped", nunca "passed".
+GATE_ORDER = ["build", "lint", "typecheck", "format_check", "deadcode", "test", "diff_coverage", "e2e"]
 STATUS_ICON = {"passed": "✓", "failed": "✗", "skipped": "–", "not_run": "?"}
 
 

@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 // Visual QA capture: screenshots (desktop + mobile) + console errors + failed requests.
 // Usage: node shot.mjs --url http://localhost:5173 --out <dir> --label after [--paths /,/login] [--wait 1500]
-//        [--viewports desktop,mobile] [--full] [--selector "#main"] [--headed]
+//        [--viewports desktop,mobile] [--full] [--selector "#main"] [--headed] [--a11y report|strict|off]
+// V2: axe-core (WCAG 2.x A/AA) per page. `report` (default) records violations; `strict` fails the page on any
+// serious/critical violation; `off` skips it.
 import { chromium, devices } from 'playwright';
+import { AxeBuilder } from '@axe-core/playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -25,13 +28,14 @@ const label = String(args.label || 'after').replace(/[^\w-]/g, '_');
 const paths = String(args.paths || '/').split(',').map((p) => p.trim()).filter(Boolean);
 const vps = String(args.viewports || 'desktop,mobile').split(',');
 const wait = Number(args.wait || 1200);
+const a11y = ['report', 'strict', 'off'].includes(String(args.a11y)) ? String(args.a11y) : 'report';
 fs.mkdirSync(args.out, { recursive: true });
 
 const redact = (s) =>
   String(s).replace(/([?&](?:token|key|apikey|api_key|access_token|auth|signature|sig|code)=)[^&#\s]+/gi, '$1***');
 
 const browser = await chromium.launch({ headless: !args.headed });
-const report = { url: args.url, label, at: new Date().toISOString(), pages: [] };
+const report = { url: args.url, label, a11y, at: new Date().toISOString(), pages: [] };
 let failures = 0;
 
 for (const vpName of vps) {
@@ -54,6 +58,15 @@ for (const vpName of vps) {
     // horizontal overflow = classic responsive bug
     entry.horizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1).catch(() => null);
     entry.title = await page.title().catch(() => '');
+    if (a11y !== 'off' && !entry.navigationError) {
+      try {
+        const res = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+        entry.a11y = res.violations.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.length }));
+      } catch (e) {
+        entry.a11yError = e.message.split('\n')[0];
+      }
+    }
+    const seriousA11y = (entry.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length;
     const file = `${label}-${vpName}-${(p.replace(/[^\w]+/g, '_').replace(/^_|_$/g, '') || 'root')}.png`;
     const target_el = args.selector ? page.locator(String(args.selector)).first() : page;
     try {
@@ -63,7 +76,8 @@ for (const vpName of vps) {
       entry.screenshotError = e.message.split('\n')[0];
     }
     entry.ok = !entry.navigationError && !entry.pageErrors.length && entry.console.every((c) => c.type !== 'error')
-      && !entry.httpErrors.some((h) => h.status >= 500) && entry.horizontalOverflow !== true;
+      && !entry.httpErrors.some((h) => h.status >= 500) && entry.horizontalOverflow !== true
+      && !(a11y === 'strict' && seriousA11y > 0);
     if (!entry.ok) failures++;
     report.pages.push(entry);
     await page.close();
@@ -73,5 +87,5 @@ for (const vpName of vps) {
 await browser.close();
 report.ok = failures === 0;
 fs.writeFileSync(path.join(args.out, `${label}-visual-report.json`), JSON.stringify(report, null, 2));
-console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, navErr: e.navigationError })) }));
+console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, a11ySerious: (e.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length, a11yTotal: (e.a11y || []).length, navErr: e.navigationError })) }));
 process.exit(report.ok ? 0 : 1);

@@ -1,0 +1,233 @@
+"""V2: orchestrator hooks (PreToolUse/Stop), autonomy hook activation, install-claude merge, worker verdicts,
+pinned scanner images, zizmor scanner, optional gates."""
+import datetime as dt
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agentic_dev import cc_hooks, claude_setup, claude_worker, gates, security
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+# ------------------------------------------------------------------ PreToolUse (orchestrator)
+@pytest.mark.parametrize("cmd", ["git push --force origin main", "git push -f origin develop", "dropdb prod"])
+def test_pretool_blocks_hard_deny(cmd, capsys):
+    rc = cc_hooks.pretool(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))
+    assert rc == 2
+    assert "PROHIBIDO" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tool,inp", [
+    ("Bash", {"command": "git status"}),
+    ("Bash", {"command": "git push origin agentic/TASK-001-x"}),
+    ("Edit", {"file_path": "C:/Users/Mario/agentic-dev/hermes/plugins/agentic-dev/guard.py"}),  # orchestrator may edit the framework
+    ("Read", {"file_path": ".env"}),  # policy decides secrets for the orchestrator, not this hook
+])
+def test_pretool_allows_the_rest(tool, inp):
+    assert cc_hooks.pretool(json.dumps({"tool_name": tool, "tool_input": inp})) == 0
+
+
+def test_hooks_never_crash_on_garbage():
+    assert cc_hooks.main("pretool", "{not json") == 0
+    assert cc_hooks.main("stop", "") == 0
+
+
+# ------------------------------------------------------------------ Stop hook
+def _task(root: Path, tid: str, state: str, at: str, url: str | None = None):
+    d = root / ".agent" / "artifacts" / f"{tid}-2026-12-13-x"
+    d.mkdir(parents=True, exist_ok=True)
+    st = {"id": tid, "title": "t", "state": state, "history": [{"at": at, "from": None, "to": state}]}
+    if url:
+        st["artifact_url"] = url
+    (d / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+
+@pytest.fixture
+def sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc_hooks, "SESSIONS", tmp_path / "sessions")
+    (tmp_path / "sessions").mkdir()
+    return tmp_path / "sessions"
+
+
+def _flag(sessions: Path, sid: str, flow: str, since: dt.datetime):
+    (sessions / sid).write_text(json.dumps({"flow": flow, "since": since.isoformat()}), encoding="utf-8")
+
+
+def test_stop_blocks_open_task_touched_in_session(tmp_path, sessions, capsys):
+    since = dt.datetime.now().astimezone() - dt.timedelta(hours=1)
+    _flag(sessions, "s1", "v2", since)
+    _task(tmp_path, "TASK-001", "REVIEW", dt.datetime.now().astimezone().isoformat())
+    _task(tmp_path, "TASK-002", "IMPLEMENT", (since - dt.timedelta(days=3)).isoformat())  # not touched this session
+    _task(tmp_path, "TASK-003", "DONE", dt.datetime.now().astimezone().isoformat())  # done but no artifact
+    _task(tmp_path, "TASK-004", "DONE", dt.datetime.now().astimezone().isoformat(), url="https://x")
+    assert cc_hooks.stop(json.dumps({"session_id": "s1", "cwd": str(tmp_path)})) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "block"
+    assert "TASK-001" in out["reason"] and "TASK-003" in out["reason"]
+    assert "TASK-002" not in out["reason"] and "TASK-004" not in out["reason"]
+
+
+def test_stop_is_bounded(tmp_path, sessions, capsys):
+    _flag(sessions, "s2", "v2", dt.datetime.now().astimezone() - dt.timedelta(hours=1))
+    _task(tmp_path, "TASK-001", "TEST", dt.datetime.now().astimezone().isoformat())
+    payload = json.dumps({"session_id": "s2", "cwd": str(tmp_path)})
+    for _ in range(cc_hooks.MAX_STOP_BLOCKS):
+        cc_hooks.stop(payload)
+    capsys.readouterr()
+    cc_hooks.stop(payload)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("flow,sid", [("v1", "s3"), (None, "s4")])
+def test_stop_ignores_v1_and_inactive_sessions(tmp_path, sessions, capsys, flow, sid):
+    if flow:
+        _flag(sessions, sid, flow, dt.datetime.now().astimezone() - dt.timedelta(hours=1))
+    _task(tmp_path, "TASK-001", "TEST", dt.datetime.now().astimezone().isoformat())
+    cc_hooks.stop(json.dumps({"session_id": sid, "cwd": str(tmp_path)}))
+    assert capsys.readouterr().out == ""
+
+
+# ------------------------------------------------------------------ autonomy hook (UserPromptSubmit)
+def _load_autonomy():
+    spec = importlib.util.spec_from_file_location("autonomy", ROOT / "claude" / "hooks" / "agentic-autonomy.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_autonomy(mod, monkeypatch, tmp_path, payload) -> str:
+    pol = tmp_path / "policy.json"
+    pol.write_text('{"autonomy": "full"}', encoding="utf-8")
+    monkeypatch.setattr(mod, "POLICY", pol)
+    monkeypatch.setattr(mod, "FLAGS", tmp_path / "flags")
+    buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8"))
+    monkeypatch.setattr(sys, "stdout", type("O", (), {"buffer": buf})())
+    mod.main()
+    return buf.getvalue().decode("utf-8")
+
+
+def test_autonomy_ignores_marker_inside_tool_results(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    tp = tmp_path / "t.jsonl"
+    tool_result = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "content": 'MARK = "<command-name>/agentic-dev</command-name>"'}]}}
+    tp.write_text(json.dumps(tool_result) + "\n", encoding="utf-8")
+    out = _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "a", "prompt": "hola", "transcript_path": str(tp)})
+    assert out == ""
+    assert not (tmp_path / "flags" / "a").exists()
+
+
+@pytest.mark.parametrize("prompt,flow,cli", [("/agentic-dev arregla X", "v2", "agentic-dev task advance"),
+                                             ("/agentic-dev-v1 arregla X", "v1", "agentic-dev-v1 task advance")])
+def test_autonomy_flows(tmp_path, monkeypatch, prompt, flow, cli):
+    mod = _load_autonomy()
+    out = json.loads(_run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "b", "prompt": prompt}))
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert cli in ctx
+    info = json.loads((tmp_path / "flags" / "b").read_text(encoding="utf-8"))
+    assert info["flow"] == flow and info["since"]
+
+
+def test_autonomy_from_user_command_in_transcript(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    tp = tmp_path / "t.jsonl"
+    ev = {"type": "user", "message": {"role": "user", "content": "<command-name>/agentic-dev</command-name> x"}}
+    tp.write_text(json.dumps(ev) + "\n", encoding="utf-8")
+    out = _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "c", "prompt": "sigue", "transcript_path": str(tp)})
+    assert "MODO AUTÓNOMO agentic-dev V2" in out
+
+
+# ------------------------------------------------------------------ install-claude
+def test_merge_settings_idempotent_and_preserves(tmp_path):
+    s = {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other-stop"}]}]}}
+    first = claude_setup.merge_settings(s, tmp_path)
+    assert set(first) == {"hook PreToolUse", "hook Stop", "hook UserPromptSubmit"}
+    assert claude_setup.merge_settings(s, tmp_path) == []
+    assert s["model"] == "opus"
+    assert any("other-stop" in h["command"] for g in s["hooks"]["Stop"] for h in g["hooks"])
+
+
+def test_install_sources_exist():
+    for src in claude_setup.FILES:
+        assert (claude_setup.SRC / src).exists(), src
+
+
+# ------------------------------------------------------------------ workers
+def test_worker_models_current_and_verdict_flags(monkeypatch):
+    assert claude_worker.MODELS["sonnet"] == "claude-sonnet-5-5"
+    assert claude_worker.MODELS["haiku"] == "claude-haiku-5-5"
+    monkeypatch.setattr(claude_worker, "which", lambda n: "claude")
+    monkeypatch.setattr(claude_worker, "_settings_file", lambda: Path("s.json"))
+    cmd = claude_worker.build_command("x", "claude-opus-5-5", None, verdict=True, max_budget_usd=2.5)
+    schema = json.loads(cmd[cmd.index("--json-schema") + 1])
+    assert schema["properties"]["verdict"]["enum"] == ["PASS", "FAIL"]
+    assert cmd[cmd.index("--max-budget-usd") + 1] == "2.5"
+    assert "--json-schema" not in claude_worker.build_command("x", "m", None)
+
+
+def test_worker_verdict_parsed(tmp_path, monkeypatch):
+    payload = {"result": "texto", "structured_output": {"verdict": "FAIL", "summary": "s", "findings": []},
+               "total_cost_usd": 0.1}
+    monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])
+    monkeypatch.setattr(claude_worker, "_run", lambda *a, **k: (0, json.dumps(payload), ""))
+    monkeypatch.setattr(claude_worker, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(claude_worker, "WORKERS_LOG", tmp_path / "w.jsonl")
+    rec = claude_worker.run_worker("x", tmp_path, task_dir=tmp_path, label="review", verdict=True)
+    assert rec["verdict"] == "FAIL"
+    assert json.loads((tmp_path / "verdict-review.json").read_text(encoding="utf-8"))["verdict"] == "FAIL"
+
+
+def test_worker_without_valid_verdict_is_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])
+    monkeypatch.setattr(claude_worker, "_run", lambda *a, **k: (0, json.dumps({"result": "PASS seguro"}), ""))
+    monkeypatch.setattr(claude_worker, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(claude_worker, "WORKERS_LOG", tmp_path / "w.jsonl")
+    rec = claude_worker.run_worker("x", tmp_path, verdict=True)
+    assert rec["verdict"] is None and rec["is_error"]
+
+
+# ------------------------------------------------------------------ security / gates
+def test_docker_images_pinned_by_digest():
+    for img in security.DOCKER_IMAGES.values():
+        assert "@sha256:" in img and ":latest" not in img
+
+
+def test_scan_actions_without_workflows(tmp_path):
+    r = security.scan_actions(tmp_path, tmp_path)
+    assert r["status"] == "ran" and r["findings"] == []
+
+
+def test_scan_actions_parses_zizmor(tmp_path, monkeypatch):
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    out = [{"ident": "template-injection", "desc": "code injection via template expansion",
+            "determinations": {"severity": "High"},
+            "locations": [{"symbolic": {"kind": "Primary", "key": {"Local": {"verbatim_path": ".github/workflows\\ci.yml"}}},
+                           "concrete": {"location": {"start_point": {"row": 9}}}}]}]
+    monkeypatch.setattr(security, "which", lambda n: "zizmor" if n == "zizmor" else None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 13, json.dumps(out), ""))
+    r = security.scan_actions(tmp_path, tmp_path)
+    assert r["status"] == "ran"
+    f = r["findings"][0]
+    assert (f["severity"], f["id"], f["file"], f["line"]) == ("high", "template-injection", ".github/workflows/ci.yml", 10)
+
+
+def test_scan_actions_tool_error_is_not_clean(tmp_path, monkeypatch):
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    monkeypatch.setattr(security, "which", lambda n: "zizmor" if n == "zizmor" else None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 2, "", "boom"))
+    assert security.scan_actions(tmp_path, tmp_path)["status"] == "error"
+
+
+def test_optional_gates_skip_without_command(tmp_path):
+    (tmp_path / ".agent").mkdir()
+    (tmp_path / ".agent" / "config.json").write_text('{"commands": {}}', encoding="utf-8")
+    res = gates.run_gates(tmp_path, only=["deadcode", "diff_coverage"])
+    assert {g["status"] for g in res["gates"].values()} == {"skipped"}
+    assert res["passed"] is True

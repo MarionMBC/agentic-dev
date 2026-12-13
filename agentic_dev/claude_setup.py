@@ -91,6 +91,14 @@ def _has(groups: list, needle: str) -> bool:
     return any(needle in str(h.get("command", "")) for g in groups for h in (g.get("hooks") or []))
 
 
+def _exe_ok(command: str) -> bool:
+    """The hook's executable is an absolute path that exists (quoted first token)."""
+    c = command.strip()
+    exe = c[1:c.index('"', 1)] if c.startswith('"') and '"' in c[1:] else c.split(" ", 1)[0]
+    p = Path(exe)
+    return p.is_absolute() and p.exists() and "windowsapps" not in exe.lower()
+
+
 def merge_settings(settings: dict, profile: Path) -> list[str]:
     """Add missing agentic-dev hooks to `settings` in place. Returns the changes made."""
     hooks = settings.setdefault("hooks", {})
@@ -104,9 +112,9 @@ def merge_settings(settings: dict, profile: Path) -> list[str]:
             groups.append(entry)
             changes.append(f"hook {event}")
             continue
-        for g in groups:  # already installed: refresh a stale command (old relative `python`, moved exe)
+        for g in groups:  # already installed: refresh only a broken command (relative `python`, exe that moved)
             for h in g.get("hooks") or []:
-                if NEEDLES[event] in str(h.get("command", "")) and h.get("command") != want:
+                if NEEDLES[event] in str(h.get("command", "")) and not _exe_ok(str(h.get("command", ""))):
                     h["command"] = want
                     changes.append(f"hook {event} (actualizado)")
     return changes

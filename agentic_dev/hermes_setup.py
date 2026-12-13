@@ -159,7 +159,7 @@ def doctor() -> dict:
     home = hermes_home()
     code, ver = _h("--version")
     tools = {}
-    for t in ("git", "node", "npx", "docker", "gitleaks", "osv-scanner", "semgrep", "trivy", "uv", "gh"):
+    for t in ("git", "node", "npx", "docker", "gitleaks", "osv-scanner", "semgrep", "trivy", "uv", "uvx", "gh"):
         tools[t] = which(t) is not None
     docker_up = False
     if tools["docker"]:
@@ -172,8 +172,10 @@ def doctor() -> dict:
     skills_linked = SKILLS_DIR.as_posix() in _config_get("skills.external_dirs").replace("\\", "/")
     playwright = (PKG_ROOT / "visual" / "node_modules" / "playwright").exists()
     code_s, status = _h("status", timeout=120)
-    provider_ok = "not connected" not in status.lower()
-    return {"hermes_version": ver.splitlines()[0] if ver else None, "hermes_home": str(home), "tools": tools,
+    from .claude_setup import install as _claude_install
+    claude_lines = _claude_install(check=True)  # hooks/commands/shims of Claude Code still match this repo?
+    return {"claude_code": "al día" if claude_lines == ["todo al día"] else claude_lines + ["→ agentic-dev install-claude"],
+            "hermes_version": ver.splitlines()[0] if ver else None, "hermes_home": str(home), "tools": tools,
             "docker_daemon": docker_up, "plugin_installed": plugin_ok,
             "plugin_enabled": plugin_ok and "agentic-dev" in plugins_out and "enabled" in plugins_out,
             "skills_linked": skills_linked, "playwright": playwright,

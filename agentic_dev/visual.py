@@ -93,8 +93,10 @@ def visual_markdown(results: list[dict]) -> str:
             lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | A11y graves/total | Screenshot |",
                       "|---|---|---|---|---|---|---|---|---|"]
             for pg in r["pages"]:
+                a11y_cell = ("ERROR axe" if pg.get("a11yError")
+                             else str(pg.get("a11ySerious", "-")) + "/" + str(pg.get("a11yTotal", "-")))
                 lines.append(f"| {pg['vp']} | {pg['path']} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
-                             f"{pg['httpErrors']} | {pg['overflow']} | {'ERROR axe' if pg.get('a11yError') else f"{pg.get('a11ySerious', '-')}/{pg.get('a11yTotal', '-')}"} | "
+                             f"{pg['httpErrors']} | {pg['overflow']} | {a11y_cell} | "
                              f"{pg.get('shot') or pg.get('navErr')} |")
             lines.append("")
     lines += ["Detalle completo (mensajes de consola, requests fallidas, violaciones axe-core WCAG 2.1 AA) en "

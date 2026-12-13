@@ -33,8 +33,23 @@ BIN_FILES = ["bin/agentic-dev-v1", "bin/agentic-dev-v1.cmd"]
 
 
 def bin_dir() -> Path:
+    """Where `uv tool install` puts executables (~/.local/bin). Not `which("agentic-dev")`: under `uv run` that
+    resolves to the repo's .venv/Scripts, which is not on the user's PATH."""
+    local = Path.home() / ".local" / "bin"
+    if local.is_dir():
+        return local
     exe = which("agentic-dev")
-    return Path(exe).parent if exe else Path.home() / ".local" / "bin"
+    return Path(exe).parent if exe else local
+
+
+def hook_python() -> str:
+    """Absolute interpreter for the autonomy hook (stdlib only). A real python on PATH — skipping the WindowsApps
+    alias, which can be a no-op stub — else the running interpreter outside a .venv."""
+    for name in ("python", "python3", "py"):
+        p = which(name)
+        if p and "windowsapps" not in p.lower():
+            return Path(p).as_posix()
+    return Path(sys.executable).as_posix()
 
 
 def _sync(src: Path, dst: Path, check: bool) -> bool:
@@ -63,7 +78,7 @@ def profiles() -> list[Path]:
 def _hook_entries(profile: Path) -> dict[str, dict]:
     exe = (which("agentic-dev") or "agentic-dev").replace("\\", "/")
     # absolute interpreter: a bare `python` may resolve to the WindowsApps alias and the hook silently does nothing
-    py = f'"{Path(sys.executable).as_posix()}" -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
+    py = f'"{hook_python()}" -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
     return {
         "PreToolUse": {"matcher": "Bash|PowerShell|mcp__.*",
                        "hooks": [{"type": "command", "command": f'"{exe}" cc-hook pretool', "timeout": 15}]},
@@ -84,9 +99,16 @@ def merge_settings(settings: dict, profile: Path) -> list[str]:
     changes = []
     for event, entry in _hook_entries(profile).items():
         groups = hooks.setdefault(event, [])
+        want = entry["hooks"][0]["command"]
         if not _has(groups, NEEDLES[event]):
             groups.append(entry)
             changes.append(f"hook {event}")
+            continue
+        for g in groups:  # already installed: refresh a stale command (old relative `python`, moved exe)
+            for h in g.get("hooks") or []:
+                if NEEDLES[event] in str(h.get("command", "")) and h.get("command") != want:
+                    h["command"] = want
+                    changes.append(f"hook {event} (actualizado)")
     return changes
 
 

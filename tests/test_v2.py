@@ -309,3 +309,12 @@ def test_autonomy_hook_uses_absolute_python(tmp_path):
 def test_v1_shim_ignores_cwd_package():
     for name in claude_setup.BIN_FILES:
         assert "python -P -m agentic_dev" in (claude_setup.SRC / name).read_text(encoding="utf-8")
+
+
+def test_merge_settings_refreshes_stale_hook_command(tmp_path):
+    s = {"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
+                                                     "command": 'python -I "C:/x/hooks/agentic-autonomy.py"'}]}]}}
+    changes = claude_setup.merge_settings(s, tmp_path)
+    assert "hook UserPromptSubmit (actualizado)" in changes
+    assert claude_setup.merge_settings(s, tmp_path) == []
+    assert len(s["hooks"]["UserPromptSubmit"]) == 1

@@ -50,7 +50,11 @@ def _runner(tool: str, root: Path, args_local: list[str], args_docker: list[str]
         return run([exe, *args_local], root, timeout=timeout), "local"
     if _docker_ok():
         net = ["--network", "none"] if tool in DOCKER_OFFLINE else []
-        cmd = ["docker", "run", "--rm", *net, "-v", f"{root}:/src", "-w", "/src", DOCKER_IMAGES[tool], *args_docker]
+        # repo read-only; reports go to a separate writable mount (/out = <repo>/.agent/reports/_tmp)
+        out = root / ".agent" / "reports" / "_tmp"
+        out.mkdir(parents=True, exist_ok=True)
+        cmd = ["docker", "run", "--rm", *net, "-v", f"{root}:/src:ro", "-v", f"{out}:/out", "-w", "/src",
+               DOCKER_IMAGES[tool], *[a.replace("/src/.agent/reports/_tmp/", "/out/") for a in args_docker]]
         return run(cmd, root, timeout=timeout), "docker"
     return None, "missing"
 

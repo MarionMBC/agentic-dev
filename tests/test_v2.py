@@ -318,3 +318,74 @@ def test_merge_settings_refreshes_stale_hook_command(tmp_path):
     assert "hook UserPromptSubmit (actualizado)" in changes
     assert claude_setup.merge_settings(s, tmp_path) == []
     assert len(s["hooks"]["UserPromptSubmit"]) == 1
+
+
+# ------------------------------------------------------------------ security review round 1 regressions
+_DROP = "DROP " + "DATABASE prod"  # split so the repo's own hooks don't flag this file's source
+
+
+@pytest.mark.parametrize("tool,inp", [
+    ("mcp__db__execute_sql", {"query": _DROP}),
+    ("mcp__shell__run", {"cmd": "gh repo " + "delete acme/app --yes"}),
+])
+def test_pretool_checks_mcp_arguments_like_workers(tool, inp):
+    payload = json.dumps({"tool_name": tool, "tool_input": inp})
+    assert cc_hooks.pretool(payload) == 2
+    assert claude_worker.hook_main(payload) == 2
+
+
+@pytest.mark.parametrize("cmd", ["git -c user.name=x push --force origin main",
+                                 "git -C ../repo push -f origin develop",
+                                 "git --git-dir=.git push --force origin master"])
+def test_pretool_blocks_force_push_with_git_global_options(cmd):
+    assert cc_hooks.pretool(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}})) == 2
+
+
+def test_pretool_guard_unavailable_is_loud(monkeypatch, capsys):
+    def boom():
+        raise FileNotFoundError("guard.py")
+    monkeypatch.setattr(cc_hooks, "_guard", boom)
+    assert cc_hooks.pretool(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}})) == 1
+    assert "NO se está aplicando" in capsys.readouterr().err
+
+
+def test_verdict_file_label_sanitized_and_redacted(tmp_path, monkeypatch):
+    payload = {"structured_output": {"verdict": "PASS", "summary": "token=ghp_" + "a" * 36, "findings": []}}
+    monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])
+    monkeypatch.setattr(claude_worker, "_run", lambda *a, **k: (0, json.dumps(payload), ""))
+    monkeypatch.setattr(claude_worker, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(claude_worker, "WORKERS_LOG", tmp_path / "w.jsonl")
+    td = tmp_path / "task"
+    td.mkdir()
+    claude_worker.run_worker("x", tmp_path, task_dir=td, label="../evil", verdict=True)
+    files = [f.name for f in td.glob("verdict-*.json")]
+    assert files == ["verdict-___evil.json"]
+    assert "a" * 36 not in (td / files[0]).read_text(encoding="utf-8")
+
+
+def test_write_settings_keeps_first_backup_and_is_atomic(tmp_path):
+    sp = tmp_path / "settings.json"
+    sp.write_text('{"original": true}', encoding="utf-8")
+    claude_setup._write_settings(sp, {"v": 1})
+    claude_setup._write_settings(sp, {"v": 2})
+    assert json.loads((tmp_path / "settings.json.bak-agentic-dev").read_text(encoding="utf-8")) == {"original": True}
+    assert json.loads(sp.read_text(encoding="utf-8")) == {"v": 2}
+    assert not list(tmp_path.glob("*.tmp-agentic-dev"))
+
+
+def test_safe_exe_rejects_cwd_and_shell_chars(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert not claude_setup._safe_exe(str(tmp_path / "python.cmd"))
+    assert not claude_setup._safe_exe("C:/x$y/python.exe")
+    assert not claude_setup._safe_exe("python")
+    assert claude_setup._safe_exe(sys.executable)
+
+
+def test_docker_fallback_mounts_repo_read_only(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(security, "which", lambda n: None)
+    monkeypatch.setattr(security, "_docker_ok", lambda: True)
+    monkeypatch.setattr(security, "run", lambda cmd, root, timeout=0: seen.setdefault("cmd", cmd) and {"exit_code": 0})
+    security._runner("gitleaks", tmp_path, [], ["dir", "/src", "--report-path", "/src/.agent/reports/_tmp/g.json"])
+    cmd = seen["cmd"]
+    assert f"{tmp_path}:/src:ro" in cmd and "--network" in cmd and "/out/g.json" in cmd

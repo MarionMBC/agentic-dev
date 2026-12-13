@@ -42,14 +42,39 @@ def bin_dir() -> Path:
     return Path(exe).parent if exe else local
 
 
+_UNSAFE = set('$`"%')
+
+
+def _safe_exe(p: str | None) -> bool:
+    """A path we may persist into a hook that runs on every prompt: absolute, outside the current directory (on
+    Windows `which` also searches cwd: a planted python.cmd in a repo must not end up in settings), no shell-expanded
+    characters, not the WindowsApps alias stub."""
+    if not p:
+        return False
+    path = Path(p)
+    try:
+        inside_cwd = path.resolve().is_relative_to(Path.cwd().resolve())
+    except OSError:
+        inside_cwd = True
+    return (path.is_absolute() and not inside_cwd and not (_UNSAFE & set(p))
+            and "windowsapps" not in p.lower())
+
+
 def hook_python() -> str:
-    """Absolute interpreter for the autonomy hook (stdlib only). A real python on PATH — skipping the WindowsApps
-    alias, which can be a no-op stub — else the running interpreter outside a .venv."""
+    """Absolute interpreter for the autonomy hook (stdlib only)."""
     for name in ("python", "python3", "py"):
         p = which(name)
-        if p and "windowsapps" not in p.lower():
+        if _safe_exe(p):
             return Path(p).as_posix()
     return Path(sys.executable).as_posix()
+
+
+def agentic_exe() -> str:
+    for cand in (bin_dir() / "agentic-dev.exe", bin_dir() / "agentic-dev"):
+        if cand.exists():
+            return cand.as_posix()
+    p = which("agentic-dev")
+    return Path(p).as_posix() if _safe_exe(p) else "agentic-dev"
 
 
 def _sync(src: Path, dst: Path, check: bool) -> bool:
@@ -76,7 +101,7 @@ def profiles() -> list[Path]:
 
 
 def _hook_entries(profile: Path) -> dict[str, dict]:
-    exe = (which("agentic-dev") or "agentic-dev").replace("\\", "/")
+    exe = agentic_exe()
     # absolute interpreter: a bare `python` may resolve to the WindowsApps alias and the hook silently does nothing
     py = f'"{hook_python()}" -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
     return {
@@ -120,6 +145,18 @@ def merge_settings(settings: dict, profile: Path) -> list[str]:
     return changes
 
 
+def _write_settings(sp: Path, settings: dict) -> None:
+    """Atomic write; keeps the FIRST backup (the user's original) and its permissions (settings may hold tokens)."""
+    bak = sp.with_name("settings.json.bak-agentic-dev")
+    if sp.exists() and not bak.exists():
+        shutil.copy2(sp, bak)
+    tmp = sp.with_name(sp.name + ".tmp-agentic-dev")
+    tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if sp.exists():
+        shutil.copymode(sp, tmp)
+    os.replace(tmp, sp)
+
+
 def install(check: bool = False) -> list[str]:
     lines = []
     bd = bin_dir()
@@ -144,9 +181,7 @@ def install(check: bool = False) -> list[str]:
         if changes:
             lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
             if not check:
-                if sp.exists():
-                    shutil.copyfile(sp, sp.with_name("settings.json.bak-agentic-dev"))
-                sp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                _write_settings(sp, settings)
     if not profiles():
         lines.append("sin perfiles de Claude Code (~/.claude)")
     return lines or ["todo al día"]

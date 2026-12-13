@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -204,6 +205,7 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
                timeout: int = 3600, task_dir: Path | None = None, label: str = "worker", verdict: bool = False,
                max_budget_usd: float | None = None) -> dict:
     mid = resolve_model(model)
+    label = re.sub(r"[^\w-]", "_", label or "") or "worker"  # used in file names inside the task dir
     cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
     env = worker_env(os.environ)
     start = time.time()
@@ -236,8 +238,8 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         v = structured.get("verdict") if isinstance(structured, dict) else None
         rec["verdict"] = v if v in ("PASS", "FAIL") else None
         if task_dir and isinstance(structured, dict):
-            (task_dir / f"verdict-{label}.json").write_text(json.dumps(structured, ensure_ascii=False, indent=2),
-                                                           encoding="utf-8")
+            (task_dir / f"verdict-{label}.json").write_text(redact(json.dumps(structured, ensure_ascii=False, indent=2)),
+                                                          encoding="utf-8")
         if rec["verdict"] is None:
             rec["is_error"] = True  # sin veredicto válido no hay PASS implícito
     if code != 0 and not parsed:

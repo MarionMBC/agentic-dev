@@ -43,6 +43,12 @@ Veredicto: PASS | FAIL (FAIL si hay ≥1 blocker)
 6. Devuelve veredicto + blockers.
 
 ## Pitfalls
+- Cobros/pagos (Square, Stripe, etc.): en la PRIMERA ronda recorre cada ruta de reintento y de error ambiguo y busca doble cobro. Comprueba cuatro cosas:
+  (1) el reintento consulta primero el estado del pago (orden ya pagada → éxito) y valida menú/precio/stock después;
+  (2) el reintento busca la orden sin recrearla: la idempotencia que compara el cuerpo (otra pestaña, otros datos de cliente) falla antes de llegar a ver el estado;
+  (3) un error ambiguo (5xx, timeout, key reusada, 400 dudoso) nunca libera el botón de pagar ni borra la marca de intento;
+  (4) las ventanas de búsqueda no dependen del reloj del cliente sin un piso.
+  En TASK-014 (carolina-hot-chicken-web) estos casos aparecieron uno por ronda y costaron cuatro revisiones.
 - Pruebas adversariales (archivos enormes, bombas de descompresión): acotar memoria y tiempo (`node --max-old-space-size=512`, `timeout 60`) y no dejar procesos vivos. Un revisor sin límite consumió 13 GB y Claude Code mató los servicios locales.
 - Capturas o imágenes que se publican (sitios, portafolios, docs públicas): ábrelas todas con Read y revisa cuatro cosas, no solo datos personales:
   (1) personas: nombres, identidades, correos, teléfonos y fotos;

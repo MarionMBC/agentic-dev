@@ -1,0 +1,189 @@
+"""`agentic-dev install-claude`: install the Claude Code side of agentic-dev into every local profile.
+
+Source of truth is `claude/` in this repo (commands, subagents, autonomy hook). Profiles: `~/.claude` and, if it
+exists, `~/.claude-otros` (alias claudecp) or the dir in AGENTIC_DEV_CLAUDE_CONFIG_DIR. Idempotent: hooks are
+identified by their command text and never duplicated; other hooks and settings are left untouched. `--check`
+only reports what differs.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from .util import which
+
+PKG_ROOT = Path(__file__).resolve().parent.parent
+SRC = PKG_ROOT / "claude"
+FILES = {
+    "commands/agentic-dev.md": "commands/agentic-dev.md",
+    "commands/agentic-dev-v1.md": "commands/agentic-dev-v1.md",
+    "agents/agentic-reviewer.md": "agents/agentic-reviewer.md",
+    "agents/agentic-security-reviewer.md": "agents/agentic-security-reviewer.md",
+    "hooks/agentic-autonomy.py": "hooks/agentic-autonomy.py",
+}
+# How an existing hook is recognised (any exe path / quoting): one needle per event.
+NEEDLES = {"PreToolUse": "cc-hook pretool", "Stop": "cc-hook stop", "UserPromptSubmit": "agentic-autonomy.py"}
+
+
+# Shims of the frozen V1.0 CLI (tag v1.0.0, worktree ~/agentic-dev-v1), next to the `agentic-dev` executable.
+BIN_FILES = ["bin/agentic-dev-v1", "bin/agentic-dev-v1.cmd"]
+
+
+def bin_dir() -> Path:
+    """Where `uv tool install` puts executables (~/.local/bin). Not `which("agentic-dev")`: under `uv run` that
+    resolves to the repo's .venv/Scripts, which is not on the user's PATH."""
+    local = Path.home() / ".local" / "bin"
+    if local.is_dir():
+        return local
+    exe = which("agentic-dev")
+    return Path(exe).parent if _safe_exe(exe) else local
+
+
+_UNSAFE = set('$`"%')
+
+
+def _safe_exe(p: str | None) -> bool:
+    """A path we may persist into a hook that runs on every prompt: absolute, outside the current directory (on
+    Windows `which` also searches cwd: a planted python.cmd in a repo must not end up in settings), no shell-expanded
+    characters, not the WindowsApps alias stub."""
+    if not p:
+        return False
+    path = Path(p)
+    try:  # the cwd hit of Windows `which` is a file directly in cwd (not anything under it: cwd may be ~)
+        from_cwd = path.resolve().parent == Path.cwd().resolve()
+    except OSError:
+        from_cwd = True
+    return (path.is_absolute() and not from_cwd and not (_UNSAFE & set(p))
+            and "windowsapps" not in p.lower())
+
+
+def hook_python() -> str:
+    """Absolute interpreter for the autonomy hook (stdlib only)."""
+    for name in ("python", "python3", "py"):
+        p = which(name)
+        if _safe_exe(p):
+            return Path(p).as_posix()
+    return Path(sys.executable).as_posix()
+
+
+def agentic_exe() -> str:
+    for cand in (bin_dir() / "agentic-dev.exe", bin_dir() / "agentic-dev"):
+        if cand.exists():
+            return cand.as_posix()
+    p = which("agentic-dev")
+    return Path(p).as_posix() if _safe_exe(p) else "agentic-dev"
+
+
+def _sync(src: Path, dst: Path, check: bool) -> bool:
+    """Copy src→dst if they differ (line endings ignored). Returns True if they differed."""
+    if dst.exists() and dst.read_bytes().replace(b"\r\n", b"\n") == src.read_bytes().replace(b"\r\n", b"\n"):
+        return False
+    if not check:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    return True
+
+
+def profiles() -> list[Path]:
+    home = Path.home()
+    cands = [home / ".claude", home / ".claude-otros"]
+    extra = os.environ.get("AGENTIC_DEV_CLAUDE_CONFIG_DIR")
+    if extra:
+        cands.append(Path(extra).expanduser())
+    out = []
+    for c in cands:
+        if c.is_dir() and c.resolve() not in [o.resolve() for o in out]:
+            out.append(c)
+    return out
+
+
+def _hook_entries(profile: Path) -> dict[str, dict]:
+    exe = agentic_exe()
+    # absolute interpreter: a bare `python` may resolve to the WindowsApps alias and the hook silently does nothing
+    py = f'"{hook_python()}" -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
+    return {
+        "PreToolUse": {"matcher": "Bash|PowerShell|mcp__.*",
+                       "hooks": [{"type": "command", "command": f'"{exe}" cc-hook pretool', "timeout": 15}]},
+        "Stop": {"hooks": [{"type": "command", "command": f'"{exe}" cc-hook stop', "timeout": 15}]},
+        "UserPromptSubmit": {"hooks": [{"type": "command", "command": py, "timeout": 10}]},
+    }
+
+
+def _has(groups: list, needle: str) -> bool:
+    return any(needle in str(h.get("command", "")) for g in groups for h in (g.get("hooks") or []))
+
+
+def _exe_ok(command: str) -> bool:
+    """The hook's executable is an absolute path that exists (quoted first token)."""
+    c = command.strip()
+    exe = c[1:c.index('"', 1)] if c.startswith('"') and '"' in c[1:] else c.split(" ", 1)[0]
+    p = Path(exe)
+    return p.is_absolute() and p.exists() and "windowsapps" not in exe.lower()
+
+
+def merge_settings(settings: dict, profile: Path) -> list[str]:
+    """Add missing agentic-dev hooks to `settings` in place. Returns the changes made."""
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("settings.hooks no es un objeto")
+    changes = []
+    for event, entry in _hook_entries(profile).items():
+        groups = hooks.setdefault(event, [])
+        want = entry["hooks"][0]["command"]
+        if not _has(groups, NEEDLES[event]):
+            groups.append(entry)
+            changes.append(f"hook {event}")
+            continue
+        for g in groups:  # already installed: refresh only a broken command (relative `python`, exe that moved)
+            for h in g.get("hooks") or []:
+                if NEEDLES[event] in str(h.get("command", "")) and not _exe_ok(str(h.get("command", ""))):
+                    h["command"] = want
+                    changes.append(f"hook {event} (actualizado)")
+    return changes
+
+
+def _write_settings(sp: Path, settings: dict) -> None:
+    """Atomic write; keeps the FIRST backup (the user's original) and its permissions (settings may hold tokens)."""
+    bak = sp.with_name("settings.json.bak-agentic-dev")
+    if sp.exists() and not bak.exists():
+        shutil.copy2(sp, bak)
+    tmp = sp.with_name(sp.name + ".tmp-agentic-dev")
+    mode = (sp.stat().st_mode & 0o777) if sp.exists() else 0o600
+    tmp.unlink(missing_ok=True)  # a leftover temp would keep its old mode
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)  # never readable by others, not even briefly
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, sp)
+
+
+def install(check: bool = False) -> list[str]:
+    lines = []
+    bd = bin_dir()
+    for rel in BIN_FILES:
+        if _sync(SRC / rel, bd / Path(rel).name, check):
+            lines.append(f"{bd}: {'difiere' if check else 'instalado'} {Path(rel).name}")
+    for prof in profiles():
+        for src_rel, dst_rel in FILES.items():
+            if _sync(SRC / src_rel, prof / dst_rel, check):
+                lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
+        sp = prof / "settings.json"
+        try:
+            settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
+        except json.JSONDecodeError as e:
+            lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
+            continue
+        try:
+            changes = merge_settings(settings, prof)
+        except ValueError as e:
+            lines.append(f"{prof}: {e}; no se tocó")
+            continue
+        if changes:
+            lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
+            if not check:
+                _write_settings(sp, settings)
+    if not profiles():
+        lines.append("sin perfiles de Claude Code (~/.claude)")
+    return lines or ["todo al día"]

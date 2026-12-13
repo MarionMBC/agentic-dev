@@ -12,13 +12,22 @@ from typing import Any, Dict, Optional
 
 _SAFE_RM_TARGETS = r"(node_modules|dist|build|out|\.next|\.cache|coverage|\.pytest_cache|__pycache__|tmp|\.turbo|\.dart_tool|target|bin|obj)"
 
+# `git push` also when global options come first: `git -c k=v push`, `git -C "my dir" push`, `git -p push`,
+# `git --git-dir .git push`, `git.exe push`. Each repetition must consume an option, so matching stays linear.
+_ARG = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]+)"""
+_GIT = r"(?<![\w.-])git(?:\.exe)?"
+_GIT_PUSH = _GIT + r"(?:\s+(?:-[cC]\s+" + _ARG + r"|-[pP]\b|--[\w-]+(?:=" + _ARG + r"|\s+" + _ARG + r")?))*\s+push\b"
+# alias that runs push: `git -c alias.x=push x --force main`, `git -c alias.x='!git push' x ...`
+_GIT_ALIAS_PUSH = _GIT + r"\b[^\n;&|]*?-c\s+[\"']?alias\.[\w-]+=[\"']?!?\s*(?:git\s+)?push\b[^\s;&|]*"
+_PUSH_ANY = "(?:" + _GIT_PUSH + "|" + _GIT_ALIAS_PUSH + ")"
+
 RULES: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, rx in [
-    ("force-push", r"\bgit\s+push\b[^\n;&|]*(--force\b|--force-with-lease\b|\s-f\b|\s\+\S)"),
-    ("push", r"\bgit\s+push\b"),
+    ("force-push", _PUSH_ANY + r"[^\n;&|]*(--force\b|--force-with-lease\b|\s-f\b|\s\+\S)"),
+    ("push", _PUSH_ANY),
     ("merge", r"\bgit\s+merge\b(?![^\n;&|]*--abort)"),
     ("rebase", r"\bgit\s+rebase\b(?![^\n;&|]*--(abort|continue|skip))"),
     ("destructive-git", r"\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|restore\s+\.|stash\s+(drop|clear)|filter-branch|filter-repo|update-ref\s+-d)"),
-    ("delete-branch", r"\bgit\s+(branch\s+-[dD]\b|push\b[^\n;&|]*--delete\b)"),
+    ("delete-branch", r"\bgit\s+branch\s+-[dD]\b|" + _PUSH_ANY + r"[^\n;&|]*--delete\b"),
     ("deploy", r"\b(firebase\s+deploy|vercel\b[^\n;&|]*--prod|netlify\s+deploy\b[^\n;&|]*--prod|fly(ctl)?\s+deploy|heroku\s+(releases|container:release)|"
                r"gcloud\s+[^\n;&|]*\b(deploy|app\s+deploy)|az\s+webapp\s+deploy|eb\s+deploy|serverless\s+deploy|sls\s+deploy|"
                r"kubectl\s+(apply|delete|rollout|scale|patch)|helm\s+(install|upgrade|uninstall|rollback)|docker\s+push|"
@@ -126,7 +135,7 @@ def _current_branch() -> str:
 
 
 def _force_push_protected(cmd: str) -> bool:
-    m = re.search(r"\bgit\s+push\b([^\n;&|]*)", cmd, re.I)
+    m = re.search(_PUSH_ANY + r"([^\n;&|]*)", cmd, re.I)
     if not m:
         return False
     args = m.group(1)

@@ -1,4 +1,5 @@
-"""Security scanning: secrets (gitleaks), dependencies (osv-scanner), SAST (semgrep), IaC/config (trivy).
+"""Security scanning: secrets (gitleaks), dependencies (osv-scanner), SAST (semgrep), IaC/config (trivy),
+GitHub Actions workflows (zizmor).
 
 Each scanner is optional: local binary first, Docker image as fallback, otherwise reported
 as NOT RUN (never as clean). Findings are normalized; secret values are never stored.
@@ -20,12 +21,18 @@ from .util import now_iso, redact, run, which
 os.environ.setdefault("PYTHONUTF8", "1")
 
 SEV_ORDER = ["critical", "high", "medium", "low", "info", "unknown"]
+# V2: fallback images pinned by tag AND digest, never `:latest`. In March 2026 the trivy `latest` image and the
+# trivy-action tags were replaced with malicious builds; references by digest were not affected
+# (GHSA-69fq-xp46-6x23). Bump = `docker buildx imagetools inspect <img>:<tag>` and paste the new digest.
 DOCKER_IMAGES = {
-    "gitleaks": "zricethezav/gitleaks:latest",
-    "osv-scanner": "ghcr.io/google/osv-scanner:latest",
-    "semgrep": "semgrep/semgrep:latest",
-    "trivy": "aquasec/trivy:latest",
+    "gitleaks": "zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f",
+    "osv-scanner": "ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde",
+    "semgrep": "semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40",
+    "trivy": "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36",
 }
+# Scanners that work fully offline run their container without network (a compromised image can't exfiltrate).
+DOCKER_OFFLINE = {"gitleaks"}
+ZIZMOR_VERSION = "1.33.1"
 
 
 def _docker_ok() -> bool:
@@ -42,7 +49,12 @@ def _runner(tool: str, root: Path, args_local: list[str], args_docker: list[str]
     if exe:
         return run([exe, *args_local], root, timeout=timeout), "local"
     if _docker_ok():
-        cmd = ["docker", "run", "--rm", "-v", f"{root}:/src", "-w", "/src", DOCKER_IMAGES[tool], *args_docker]
+        net = ["--network", "none"] if tool in DOCKER_OFFLINE else []
+        # repo read-only; reports go to a separate writable mount (/out = <repo>/.agent/reports/_tmp)
+        out = root / ".agent" / "reports" / "_tmp"
+        out.mkdir(parents=True, exist_ok=True)
+        cmd = ["docker", "run", "--rm", *net, "-v", f"{root}:/src:ro", "-v", f"{out}:/out", "-w", "/src",
+               DOCKER_IMAGES[tool], *[a.replace("/src/.agent/reports/_tmp/", "/out/") for a in args_docker]]
         return run(cmd, root, timeout=timeout), "docker"
     return None, "missing"
 
@@ -160,7 +172,53 @@ def scan_config(root: Path, out: Path) -> dict:
             "error": None if ok else r["output_tail"]}
 
 
-SCANNERS = {"secrets": scan_secrets, "deps": scan_deps, "sast": scan_sast, "config": scan_config}
+_ZIZMOR_SEV = {"high": "high", "medium": "medium", "low": "low", "informational": "info", "unknown": "unknown"}
+
+
+def scan_actions(root: Path, out: Path) -> dict:
+    """zizmor over .github/workflows: template injection, unpinned actions, credential persistence, dangerous
+    triggers (the trivy-action incident pattern). Local `zizmor`, else `uvx zizmor@<pinned>`; offline audits only."""
+    wf = root / ".github" / "workflows"
+    if not wf.is_dir():
+        return {"tool": "zizmor", "status": "ran", "via": "-", "findings": [], "note": "sin .github/workflows"}
+    args = ["--format", "json", "--offline", "--no-progress", str(wf)]
+    if which("zizmor"):
+        cmd, how = [which("zizmor"), *args], "local"
+    elif which("uvx"):
+        cmd, how = [which("uvx"), f"zizmor@{ZIZMOR_VERSION}", *args], "uvx"
+    else:
+        return {"tool": "zizmor", "status": "not_run", "reason": "zizmor no instalado y uvx no disponible", "findings": []}
+    try:  # full stdout (util.run keeps only a tail, which truncates the JSON)
+        p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+        code, stdout, err = p.returncode, p.stdout or "", p.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        code, stdout, err = 124, "", str(e)
+    # 0 = clean, 10-14 = findings by max severity; anything else is a tool error
+    ok = code == 0 or 10 <= code <= 14
+    try:
+        data = json.loads(stdout[stdout.find("["):]) if "[" in stdout else []
+    except json.JSONDecodeError:
+        data, ok = [], False
+    findings = []
+    for f in data if isinstance(data, list) else []:
+        if f.get("ignored"):  # suppressed in the workflow with `# zizmor: ignore[...]`
+            continue
+        loc = next((l for l in f.get("locations", []) if (l.get("symbolic") or {}).get("kind") == "Primary"),
+                   (f.get("locations") or [{}])[0])
+        key = ((loc.get("symbolic") or {}).get("key") or {}).get("Local") or {}
+        row = (((loc.get("concrete") or {}).get("location") or {}).get("start_point") or {}).get("row")
+        sev = str((f.get("determinations") or {}).get("severity") or "unknown").lower()
+        findings.append({"tool": "zizmor", "category": "ci", "severity": _ZIZMOR_SEV.get(sev, "unknown"),
+                         "id": f.get("ident"), "title": redact(str(f.get("desc") or ""))[:200],
+                         "file": _rel(root, str(key.get("verbatim_path") or key.get("given_path") or "")),
+                         "line": row + 1 if isinstance(row, int) else None})
+    if ok and not data and code != 0:
+        ok = False
+    return {"tool": "zizmor", "status": "ran" if ok else "error", "via": how, "findings": findings,
+            "error": None if ok else redact(err[-1500:])}
+
+
+SCANNERS = {"secrets": scan_secrets, "deps": scan_deps, "sast": scan_sast, "config": scan_config, "actions": scan_actions}
 
 
 def _git_out(root: Path, *args: str) -> str:

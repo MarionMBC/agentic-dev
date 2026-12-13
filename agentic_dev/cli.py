@@ -482,7 +482,10 @@ def cmd_security(a) -> int:
     except ValueError as e:
         print(f"config inválida: {e}")
         return 2
-    res = security.run_security(root, only=a.only.split(",") if a.only else cfg.get("scanners"),
+    scanners = cfg.get("scanners")
+    if scanners and "actions" not in scanners and set(scanners) >= {"secrets", "deps", "sast", "config"}:
+        scanners = [*scanners, "actions"]  # V2: configs de V1 (los 4 scanners) suman zizmor sin migración
+    res = security.run_security(root, only=a.only.split(",") if a.only else scanners,
                                 fail_on=a.fail_on or cfg.get("fail_on", "high"), baseline=baseline,
                                 exclude=exclude)
     md = security.security_markdown(res)
@@ -541,19 +544,34 @@ def cmd_claude(a) -> int:
     try:
         td = _task_dir(root, a.task) if a.task else None
         rec = claude_worker.run_worker(prompt, root, model=a.model, max_turns=a.max_turns, timeout=a.timeout,
-                                       task_dir=td, label=a.label)
+                                       task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd)
     except (claude_worker.WorkerError, taskstate.TransitionError) as e:
         print(f"✗ {e}")
         return 1
     _panel_refresh(root)
     print(rec["result"])
     print(f"\n— worker {rec['label']} · {rec['model']} · exit {rec['exit_code']} · {rec['seconds']}s · turnos {rec['turns']}"
-          + (f" · ${rec['cost_usd']:.2f}" if rec.get("cost_usd") else "") + (f"\n{rec.get('stderr')}" if rec.get("stderr") else ""))
+          + (f" · ${rec['cost_usd']:.2f}" if rec.get("cost_usd") else "")
+          + (f" · veredicto {rec.get('verdict') or 'INVÁLIDO'}" if a.verdict else "")
+          + (f"\n{rec.get('stderr')}" if rec.get("stderr") else ""))
+    if a.verdict and rec.get("verdict") == "FAIL":
+        return 3
     return 1 if rec["is_error"] else 0
 
 
+def _stdin_utf8() -> str:
+    """Hooks: Claude Code sends UTF-8; sys.stdin on Windows decodes cp1252 and turns bytes like 0x81 («Á») into
+    surrogates that later crash the deny message (fail-open). Read raw bytes and decode as UTF-8."""
+    return sys.stdin.buffer.read().decode("utf-8", "replace")
+
+
 def cmd_claude_hook(a) -> int:
-    return claude_worker.hook_main(sys.stdin.read())
+    return claude_worker.hook_main(_stdin_utf8())
+
+
+def cmd_cc_hook(a) -> int:
+    from . import cc_hooks
+    return cc_hooks.main(a.kind, _stdin_utf8())
 
 
 def _panel_refresh(root: Path | None = None) -> None:
@@ -607,7 +625,8 @@ def cmd_visual(a) -> int:
     r = visual.capture(root, out, a.url or vcfg.get("base_url"), a.label,
                        a.paths.split(",") if a.paths else vcfg.get("paths", ["/"]),
                        a.viewports.split(",") if a.viewports else vcfg.get("viewports", ["desktop", "mobile"]),
-                       dev_command=vcfg.get("dev_command"), start=a.start, full=a.full, selector=a.selector)
+                       dev_command=vcfg.get("dev_command"), start=a.start, full=a.full, selector=a.selector,
+                       a11y=a.a11y or vcfg.get("a11y", "report"))
     if td:
         results_p = td / "visual.json"
         results = json.loads(results_p.read_text(encoding="utf-8")) if results_p.exists() else []
@@ -748,6 +767,14 @@ def cmd_install_hermes(a) -> int:
     return 0
 
 
+def cmd_install_claude(a) -> int:
+    from . import claude_setup
+    lines = claude_setup.install(check=a.check)
+    for line in lines:
+        print(line)
+    return 1 if a.check and lines != ["todo al día"] else 0
+
+
 def cmd_doctor(a) -> int:
     d = doctor()
     _p(d)
@@ -853,9 +880,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--label", default="worker", help="rol: implement, review, diagnose, architect...")
     p.add_argument("--max-turns", type=int)
     p.add_argument("--timeout", type=int, default=3600)
+    p.add_argument("--verdict", action="store_true",
+                   help="salida estructurada {verdict PASS|FAIL, summary, findings[]} validada por JSON Schema; "
+                        "guarda verdict-<label>.json en la tarea; exit 3 = FAIL")
+    p.add_argument("--max-budget-usd", type=float, help="tope de gasto del worker (claude --max-budget-usd)")
     p.set_defaults(fn=cmd_claude)
 
     sp.add_parser("claude-hook", help="(interno) hook PreToolUse de los workers Claude").set_defaults(fn=cmd_claude_hook)
+    p = sp.add_parser("cc-hook", help="(interno) hooks de la sesión orquestadora de Claude Code (PreToolUse/Stop)")
+    p.add_argument("kind", choices=["pretool", "stop"])
+    p.set_defaults(fn=cmd_cc_hook)
 
     p = sp.add_parser("panel", help="panel HTML de features/fixes/workers de todos los repos")
     p.add_argument("--open", action="store_true", help="abrir el panel en vivo (levanta el servidor local si hace falta)")
@@ -871,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sp.add_parser("security", help="gitleaks + osv-scanner + semgrep + trivy")
     p.add_argument("--task")
-    p.add_argument("--only", help="csv: secrets,deps,sast,config")
+    p.add_argument("--only", help="csv: secrets,deps,sast,config,actions")
     p.add_argument("--fail-on", choices=["critical", "high", "medium", "low"])
     p.add_argument("--ai", action="store_true", help="revisión IA con la metodología de claude-code-security-review (worker Claude)")
     p.add_argument("--model", help="modelo del worker para --ai (defecto opus)")
@@ -888,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--start", action="store_true", help="levantar dev_command si la URL no responde")
     p.add_argument("--full", action="store_true")
     p.add_argument("--selector")
+    p.add_argument("--a11y", choices=["report", "strict", "off"], help="axe-core WCAG 2.1 AA (defecto: visual.a11y o report)")
     p.set_defaults(fn=cmd_visual)
 
     p = sp.add_parser("artifact", help="generar report.md de la tarea")
@@ -941,6 +976,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="full: los agentes deciden todo salvo borrar BD/repo; guarded: vuelve a pedir aprobación")
     p.set_defaults(fn=cmd_install_hermes)
 
+    p = sp.add_parser("install-claude", help="comandos /agentic-dev(-v1), subagentes reviewer y hooks en los perfiles de Claude Code")
+    p.add_argument("--check", action="store_true", help="solo reportar diferencias (exit 1 si hay)")
+    p.set_defaults(fn=cmd_install_claude)
     sp.add_parser("doctor", help="verificar instalación").set_defaults(fn=cmd_doctor)
 
     p = sp.add_parser("run", help="lanzar Hermes con el orquestador en el repo actual")

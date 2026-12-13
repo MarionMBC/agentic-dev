@@ -8,6 +8,11 @@
 > security scanners (gitleaks, osv-scanner, semgrep, trivy), visual QA with Playwright and honest evidence reports.
 > Documentation below is in Spanish; contributions in English or Spanish are welcome.
 
+> **V2 (2.0.0, 2026-12-13)** — hooks deterministas en Claude Code, veredictos JSON, zizmor, imágenes por digest,
+> accesibilidad en Visual QA. Ver [CHANGELOG.md](CHANGELOG.md). **V1.0** congelada en el tag `v1.0.0`:
+> `git worktree add ../agentic-dev-v1 v1.0.0` + shim `agentic-dev-v1` (`PYTHONPATH=<worktree> python -m agentic_dev`).
+> Claude Code: `agentic-dev install-claude` instala `/agentic-dev` (V2) y `/agentic-dev-v1`.
+
 Framework de desarrollo agéntico sobre **Hermes Agent v0.21.4** (Nous Research): modular,
 reutilizable entre repos y persistente por proyecto.
 
@@ -88,6 +93,7 @@ cd ~/agentic-dev
 uv tool install --editable .               # o: pip install -e .   (instala el CLI `agentic-dev`)
 (cd visual && npm install && npx playwright install chromium)   # opcional: QA visual
 agentic-dev install-hermes                 # external_dirs + plugin + bundle + delegation
+agentic-dev install-claude                 # Claude Code: /agentic-dev, /agentic-dev-v1, subagentes y hooks
 agentic-dev doctor
 ```
 
@@ -140,7 +146,7 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev task new "título" --request "..." [--ui]` | Crea `TASK-NNN` |
 | `agentic-dev task advance\|fail\|retest\|skip\|resume\|status T` | Transiciones de estado (exit 2 = FIX, 3 = BLOCKED, 4 = transición inválida) |
 | `agentic-dev gates [--task T] [--only build,test]` | Ejecuta build, lint, typecheck, format, test y e2e |
-| `agentic-dev security [--task T] [--only secrets,deps,sast,config]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (globs por segmento: `*` no cruza `/`, `**` = cualquier profundidad; cada patrón debe anclarse en una carpeta literal; los secretos nunca se excluyen; config inválida = exit 2; el reporte muestra cuántos hallazgos se excluyeron) |
+| `agentic-dev security [--task T] [--only secrets,deps,sast,config,actions]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (globs por segmento: `*` no cruza `/`, `**` = cualquier profundidad; cada patrón debe anclarse en una carpeta literal; los secretos nunca se excluyen; config inválida = exit 2; el reporte muestra cuántos hallazgos se excluyeron) |
 | `agentic-dev visual --task T --label before\|after --start [--paths /a,/b]` | Screenshots y reporte de consola y red |
 | `agentic-dev artifact build T` | Genera `report.md` |
 | `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |

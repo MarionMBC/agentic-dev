@@ -37,4 +37,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: zizmor (GitHub Actions security audit)
-        run: python -m pip install zizmor==1.33.1 && zizmor --offline .github/workflows
+        run: |
+          echo "zizmor==1.33.1 --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151" > zizmor-req.txt
+          python -m pip install --require-hashes --only-binary=:all: -r zizmor-req.txt
+          zizmor --offline .github/workflows

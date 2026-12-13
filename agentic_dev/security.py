@@ -197,6 +197,8 @@ def scan_actions(root: Path, out: Path) -> dict:
         data, ok = [], False
     findings = []
     for f in data if isinstance(data, list) else []:
+        if f.get("ignored"):  # suppressed in the workflow with `# zizmor: ignore[...]`
+            continue
         loc = next((l for l in f.get("locations", []) if (l.get("symbolic") or {}).get("kind") == "Primary"),
                    (f.get("locations") or [{}])[0])
         key = ((loc.get("symbolic") or {}).get("key") or {}).get("Local") or {}

@@ -77,7 +77,7 @@ for (const vpName of vps) {
     }
     entry.ok = !entry.navigationError && !entry.pageErrors.length && entry.console.every((c) => c.type !== 'error')
       && !entry.httpErrors.some((h) => h.status >= 500) && entry.horizontalOverflow !== true
-      && !(a11y === 'strict' && seriousA11y > 0);
+      && !(a11y === 'strict' && (seriousA11y > 0 || entry.a11yError));
     if (!entry.ok) failures++;
     report.pages.push(entry);
     await page.close();
@@ -87,5 +87,5 @@ for (const vpName of vps) {
 await browser.close();
 report.ok = failures === 0;
 fs.writeFileSync(path.join(args.out, `${label}-visual-report.json`), JSON.stringify(report, null, 2));
-console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, a11ySerious: (e.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length, a11yTotal: (e.a11y || []).length, navErr: e.navigationError })) }));
+console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, a11ySerious: (e.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length, a11yTotal: (e.a11y || []).length, a11yError: e.a11yError, navErr: e.navigationError })) }));
 process.exit(report.ok ? 0 : 1);

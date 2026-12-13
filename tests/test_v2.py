@@ -231,3 +231,81 @@ def test_optional_gates_skip_without_command(tmp_path):
     res = gates.run_gates(tmp_path, only=["deadcode", "diff_coverage"])
     assert {g["status"] for g in res["gates"].values()} == {"skipped"}
     assert res["passed"] is True
+
+
+# ------------------------------------------------------------------ review round 1 regressions
+@pytest.mark.parametrize("hook", ["cc-hook pretool", "claude-hook"])
+def test_hook_blocks_with_non_cp1252_utf8_bytes(hook):
+    """«Á» = C3 81; 0x81 is undefined in cp1252. V2.0 pre-fix: surrogate → UnicodeEncodeError → exit 0 (fail-open)."""
+    payload = '{"tool_name":"Bash","tool_input":{"command":"echo Á && git push --force origin main"}}'.encode("utf-8")
+    p = subprocess.run([sys.executable, "-m", "agentic_dev", *hook.split()], input=payload, capture_output=True,
+                       cwd=ROOT, env={**__import__("os").environ, "PYTHONIOENCODING": "cp1252"})
+    assert p.returncode == 2, p.stderr
+
+
+def test_autonomy_ignores_task_notifications_and_meta(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    tp = tmp_path / "t.jsonl"
+    evs = [
+        {"type": "user", "message": {"role": "user", "content":
+            "<task-notification><result>MARK_V2 = \"<command-name>/agentic-dev</command-name>\"</result></task-notification>"}},
+        {"type": "user", "message": {"role": "user", "content": "<bash-stdout><command-name>/agentic-dev</command-name></bash-stdout>"}},
+        {"type": "user", "isMeta": True, "message": {"role": "user", "content": [
+            {"type": "text", "text": "<command-name>/agentic-dev</command-name>"}]}},
+        {"type": "user", "message": {"role": "user", "content": "mira <command-name>/agentic-dev</command-name> en el doc"}},
+    ]
+    tp.write_text("\n".join(json.dumps(e) for e in evs) + "\n", encoding="utf-8")
+    assert _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "n", "prompt": "hola", "transcript_path": str(tp)}) == ""
+
+
+def test_autonomy_flag_written_in_guarded_and_since_renewed_on_flow_change(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    pol = tmp_path / "policy.json"
+    out = _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "g", "prompt": "/agentic-dev-v1 x"})
+    flag = tmp_path / "flags" / "g"
+    flag.write_text(json.dumps({"flow": "v1", "since": "2020-01-01T00:00:00+00:00"}), encoding="utf-8")
+    (tmp_path / "flags" / "g.stops").write_text("3", encoding="utf-8")
+    pol.write_text('{"autonomy": "guarded"}', encoding="utf-8")
+    monkeypatch.setattr(mod, "POLICY", pol)
+    buf = io.BytesIO()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(
+        {"session_id": "g", "prompt": "/agentic-dev y"}).encode()), encoding="utf-8"))
+    monkeypatch.setattr(sys, "stdout", type("O", (), {"buffer": buf})())
+    mod.main()
+    assert out and buf.getvalue() == b""  # guarded: no autonomy context…
+    info = json.loads(flag.read_text(encoding="utf-8"))
+    assert info["flow"] == "v2" and not info["since"].startswith("2020")  # …but the flow flag is updated
+    assert not (tmp_path / "flags" / "g.stops").exists()
+
+
+def test_worker_verdict_outside_enum_is_error(tmp_path, monkeypatch):
+    payload = {"structured_output": {"verdict": "pass", "summary": "", "findings": []}}
+    monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])
+    monkeypatch.setattr(claude_worker, "_run", lambda *a, **k: (0, json.dumps(payload), ""))
+    monkeypatch.setattr(claude_worker, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(claude_worker, "WORKERS_LOG", tmp_path / "w.jsonl")
+    rec = claude_worker.run_worker("x", tmp_path, verdict=True)
+    assert rec["verdict"] is None and rec["is_error"]
+
+
+def test_scan_actions_skips_ignored(tmp_path, monkeypatch):
+    (tmp_path / ".github" / "workflows").mkdir(parents=True)
+    out = [{"ident": "artipacked", "ignored": True, "determinations": {"severity": "Medium"}, "locations": []}]
+    monkeypatch.setattr(security, "which", lambda n: "zizmor" if n == "zizmor" else None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(out), ""))
+    assert security.scan_actions(tmp_path, tmp_path)["findings"] == []
+
+
+def test_merge_settings_rejects_non_dict_hooks(tmp_path):
+    with pytest.raises(ValueError):
+        claude_setup.merge_settings({"hooks": []}, tmp_path)
+
+
+def test_autonomy_hook_uses_absolute_python(tmp_path):
+    cmd = claude_setup._hook_entries(tmp_path)["UserPromptSubmit"]["hooks"][0]["command"]
+    assert cmd.startswith('"') and Path(cmd.split('"')[1]).is_absolute()
+
+
+def test_v1_shim_ignores_cwd_package():
+    for name in claude_setup.BIN_FILES:
+        assert "python -P -m agentic_dev" in (claude_setup.SRC / name).read_text(encoding="utf-8")

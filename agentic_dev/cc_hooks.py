@@ -50,9 +50,13 @@ def pretool(stdin_text: str) -> int:
         g.audit(f"orchestrator-deny:{deny[0]}", str(deny[1])[:200])
     except Exception:
         pass
-    sys.stderr.write(f"agentic-dev: PROHIBIDO [{deny[0]}] → {deny[1]}. Acción irreversible fuera de la política "
-                     "(hard_deny). No reintentes con variantes; repórtalo.\n")
-    return 2
+    try:
+        msg = (f"agentic-dev: PROHIBIDO [{deny[0]}] → {deny[1]}. Acción irreversible fuera de la política "
+               "(hard_deny). No reintentes con variantes; repórtalo.\n")
+        sys.stderr.write(msg.encode("utf-8", "backslashreplace").decode("utf-8", "replace"))
+    except Exception:
+        pass
+    return 2  # block even if the message could not be written
 
 
 def session_flag(session_id: str) -> Path:
@@ -120,7 +124,7 @@ def stop(stdin_text: str) -> int:
     flow, since = flag_info(flag)
     if flow != "v2":
         return 0
-    counter = flag.with_suffix(".stops")
+    counter = flag.with_name(flag.name + ".stops")
     try:
         n = int(counter.read_text(encoding="utf-8") or 0)
     except Exception:

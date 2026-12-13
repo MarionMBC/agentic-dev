@@ -48,12 +48,21 @@ V1_EXTRA = """
 - Flujo V1.0 congelado: todo comando `agentic-dev <sub>` de las skills se ejecuta como `agentic-dev-v1 <sub>`."""
 
 
+# Transcript entries with type "user" that the user did NOT type: background-task results, shell/local command
+# output echoed back. A marker quoted inside them must never activate autonomy.
+_NOT_TYPED = ("<task-notification>", "<bash-", "<local-command-", "<system-reminder>", "<user-prompt-submit-hook>")
+
+
 def _invoked(text: str) -> str | None:
-    """Flow invoked by this user text, or None."""
+    """Flow invoked by this user text, or None. Only a slash command typed by the user counts: the prompt starts
+    with `/agentic-dev…`, or the transcript form of a slash command (starts with <command-message>/<command-name>)."""
     t = text.lstrip()
-    if MARK_V1 in text or t.startswith("/agentic-dev-v1"):
+    if t.startswith(_NOT_TYPED):
+        return None
+    slash = t.startswith(("<command-message>", "<command-name>"))
+    if t.startswith("/agentic-dev-v1") or (slash and MARK_V1 in t):
         return "v1"
-    if MARK_V2 in text or t == "/agentic-dev" or t.startswith(("/agentic-dev ", "/agentic-dev\n")):
+    if t == "/agentic-dev" or t.startswith(("/agentic-dev ", "/agentic-dev\n")) or (slash and MARK_V2 in t):
         return "v2"
     return None
 
@@ -68,7 +77,7 @@ def _user_texts(tp: str):
                 ev = json.loads(line)
             except Exception:
                 continue
-            if ev.get("type") != "user":
+            if ev.get("type") != "user" or ev.get("isMeta") or ev.get("isCompactSummary"):
                 continue
             content = (ev.get("message") or {}).get("content")
             if isinstance(content, str):
@@ -113,13 +122,15 @@ def _read_flag(flag: Path) -> dict:
         return {}
 
 
+def _autonomy_full() -> bool:
+    try:
+        return json.loads(POLICY.read_text(encoding="utf-8")).get("autonomy") == "full"
+    except Exception:
+        return False
+
+
 def main() -> None:
     data = json.load(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
-    try:
-        if json.loads(POLICY.read_text(encoding="utf-8")).get("autonomy") != "full":
-            return
-    except Exception:
-        return
     sid = str(data.get("session_id") or "nosession")
     flag = FLAGS / sid
     prompt = str(data.get("prompt", ""))
@@ -135,12 +146,18 @@ def main() -> None:
         if not flag.exists():
             return
         flow = "v2"  # legacy empty flag written by the V1 hook
+    # The flow flag is written whatever the autonomy level: the Stop hook enforces closing tasks in guarded mode too.
     try:
         FLAGS.mkdir(parents=True, exist_ok=True)
-        since = info.get("since") or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        since = info.get("since") if info.get("flow") == flow else None  # flow change = new session window
+        since = since or datetime.datetime.now().astimezone().isoformat(timespec="seconds")
         flag.write_text(json.dumps({"flow": flow, "since": since}), encoding="utf-8")
+        if now_flow:
+            flag.with_name(flag.name + ".stops").unlink(missing_ok=True)  # new invocation: Stop warnings reset
     except Exception:
         pass
+    if not _autonomy_full():
+        return
     cli = CLI[flow]
     ctx = COMMON.format(ver="V2" if flow == "v2" else "V1.0", cli=cli) + (V2_EXTRA if flow == "v2" else V1_EXTRA)
     if now_flow:

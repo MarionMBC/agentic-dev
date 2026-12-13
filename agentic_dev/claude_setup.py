@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 from .util import which
@@ -27,6 +28,25 @@ FILES = {
 NEEDLES = {"PreToolUse": "cc-hook pretool", "Stop": "cc-hook stop", "UserPromptSubmit": "agentic-autonomy.py"}
 
 
+# Shims of the frozen V1.0 CLI (tag v1.0.0, worktree ~/agentic-dev-v1), next to the `agentic-dev` executable.
+BIN_FILES = ["bin/agentic-dev-v1", "bin/agentic-dev-v1.cmd"]
+
+
+def bin_dir() -> Path:
+    exe = which("agentic-dev")
+    return Path(exe).parent if exe else Path.home() / ".local" / "bin"
+
+
+def _sync(src: Path, dst: Path, check: bool) -> bool:
+    """Copy src→dst if they differ (line endings ignored). Returns True if they differed."""
+    if dst.exists() and dst.read_bytes().replace(b"\r\n", b"\n") == src.read_bytes().replace(b"\r\n", b"\n"):
+        return False
+    if not check:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    return True
+
+
 def profiles() -> list[Path]:
     home = Path.home()
     cands = [home / ".claude", home / ".claude-otros"]
@@ -42,7 +62,8 @@ def profiles() -> list[Path]:
 
 def _hook_entries(profile: Path) -> dict[str, dict]:
     exe = (which("agentic-dev") or "agentic-dev").replace("\\", "/")
-    py = f'python -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
+    # absolute interpreter: a bare `python` may resolve to the WindowsApps alias and the hook silently does nothing
+    py = f'"{Path(sys.executable).as_posix()}" -I "{(profile / "hooks" / "agentic-autonomy.py").as_posix()}"'
     return {
         "PreToolUse": {"matcher": "Bash|PowerShell|mcp__.*",
                        "hooks": [{"type": "command", "command": f'"{exe}" cc-hook pretool', "timeout": 15}]},
@@ -58,6 +79,8 @@ def _has(groups: list, needle: str) -> bool:
 def merge_settings(settings: dict, profile: Path) -> list[str]:
     """Add missing agentic-dev hooks to `settings` in place. Returns the changes made."""
     hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("settings.hooks no es un objeto")
     changes = []
     for event, entry in _hook_entries(profile).items():
         groups = hooks.setdefault(event, [])
@@ -69,23 +92,25 @@ def merge_settings(settings: dict, profile: Path) -> list[str]:
 
 def install(check: bool = False) -> list[str]:
     lines = []
+    bd = bin_dir()
+    for rel in BIN_FILES:
+        if _sync(SRC / rel, bd / Path(rel).name, check):
+            lines.append(f"{bd}: {'difiere' if check else 'instalado'} {Path(rel).name}")
     for prof in profiles():
         for src_rel, dst_rel in FILES.items():
-            src, dst = SRC / src_rel, prof / dst_rel
-            same = dst.exists() and dst.read_bytes().replace(b"\r\n", b"\n") == src.read_bytes().replace(b"\r\n", b"\n")
-            if same:
-                continue
-            lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
-            if not check:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
+            if _sync(SRC / src_rel, prof / dst_rel, check):
+                lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         sp = prof / "settings.json"
         try:
             settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
         except json.JSONDecodeError as e:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
-        changes = merge_settings(settings, prof)
+        try:
+            changes = merge_settings(settings, prof)
+        except ValueError as e:
+            lines.append(f"{prof}: {e}; no se tocó")
+            continue
         if changes:
             lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
             if not check:

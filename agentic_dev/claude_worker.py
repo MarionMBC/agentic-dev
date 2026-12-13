@@ -93,8 +93,12 @@ def hook_main(stdin_text: str) -> int:
         # tool name (mcp__dokploy__application-delete) and any URL/command inside the arguments
         deny = guard.hard_deny(tool, inp) or guard.hard_deny("terminal", {"command": json.dumps(inp, ensure_ascii=False)})
     if deny:
-        sys.stderr.write(f"agentic-dev: PROHIBIDO [{deny[0]}] → {deny[1]}. No reintentes con variantes.\n")
-        return 2
+        try:
+            sys.stderr.write(f"agentic-dev: PROHIBIDO [{deny[0]}] → {deny[1]}. No reintentes con variantes.\n"
+                             .encode("utf-8", "backslashreplace").decode("utf-8", "replace"))
+        except Exception:
+            pass
+        return 2  # block even if the message could not be written
     return 0
 
 
@@ -229,7 +233,8 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
             encoding="utf-8")
     rec["result"] = result_text
     if verdict:
-        rec["verdict"] = structured.get("verdict") if isinstance(structured, dict) else None
+        v = structured.get("verdict") if isinstance(structured, dict) else None
+        rec["verdict"] = v if v in ("PASS", "FAIL") else None
         if task_dir and isinstance(structured, dict):
             (task_dir / f"verdict-{label}.json").write_text(json.dumps(structured, ensure_ascii=False, indent=2),
                                                            encoding="utf-8")

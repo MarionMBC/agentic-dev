@@ -559,13 +559,19 @@ def cmd_claude(a) -> int:
     return 1 if rec["is_error"] else 0
 
 
+def _stdin_utf8() -> str:
+    """Hooks: Claude Code sends UTF-8; sys.stdin on Windows decodes cp1252 and turns bytes like 0x81 («Á») into
+    surrogates that later crash the deny message (fail-open). Read raw bytes and decode as UTF-8."""
+    return sys.stdin.buffer.read().decode("utf-8", "replace")
+
+
 def cmd_claude_hook(a) -> int:
-    return claude_worker.hook_main(sys.stdin.read())
+    return claude_worker.hook_main(_stdin_utf8())
 
 
 def cmd_cc_hook(a) -> int:
     from . import cc_hooks
-    return cc_hooks.main(a.kind, sys.stdin.read())
+    return cc_hooks.main(a.kind, _stdin_utf8())
 
 
 def _panel_refresh(root: Path | None = None) -> None:

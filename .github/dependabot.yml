@@ -1,14 +1,22 @@
 version: 2
+# cooldown: no proponer una versión hasta que lleve N días publicada. Los gusanos de npm de 2026 (Shai-Hulud y
+# derivados) se detectaban y retiraban en horas/días: esperar evita adoptar la versión comprometida.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: npm
     directory: /visual
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7

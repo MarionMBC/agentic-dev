@@ -29,6 +29,13 @@ V1.0 queda congelada en el tag `v1.0.0` (worktree `~/agentic-dev-v1`, CLI `agent
   trivy 0.77.0); gitleaks corre sin red.
 - CI: actions fijadas a checkout v7.0.1 / setup-python v7.1.0 por SHA, `persist-credentials: false`, job zizmor,
   Dependabot (actions, npm, pip), matriz Python 3.11–3.14.
+- Hook del orquestador: los argumentos de herramientas MCP pasan por las mismas reglas irreversibles que la terminal
+  (paridad con el hook de workers). `git -c k=v push`, `git -C dir push` y `git --opt push` ya no esquivan las
+  reglas de push/force-push/borrado de rama. Guard no disponible = error visible (exit 1), no un pase silencioso.
+- `install-claude`: escritura atómica de `settings.json`, conserva el primer backup con sus permisos, no persiste
+  ejecutables del directorio actual ni rutas con `$`, comillas o `%`.
+- Workers: label saneado para nombres de archivo; `verdict-<label>.json` redactado. Títulos de tareas inyectados en
+  el contexto marcados como dato. Fallback Docker monta el repo en solo lectura.
 
 ### Calidad
 - Gates opcionales `deadcode` y `diff_coverage` (sin comando = skipped).

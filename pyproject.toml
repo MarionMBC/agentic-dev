@@ -16,4 +16,4 @@ build-backend = "setuptools.build_meta"
 packages = ["agentic_dev"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=9.2.0"]

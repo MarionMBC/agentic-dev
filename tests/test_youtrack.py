@@ -33,6 +33,9 @@ def make_handler(yt):
             self.wfile.write(body)
 
         def _auth(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if yt.down and n:
+                self.rfile.read(n)  # drain the body first: answering early makes Windows reset the connection
             if yt.down:
                 self._send(503, {"error": "down"})
                 return False
@@ -158,3 +161,19 @@ def test_bad_token_blocks_creation(env, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "wrong-token" not in out and "--no-youtrack" in out
     assert cli.main(["task", "new", "Algo nuevo", "--no-youtrack"]) == 0
+
+
+
+@pytest.mark.parametrize("exc", [ConnectionAbortedError(10053, "aborted"), ConnectionResetError(104, "reset"),
+                                 TimeoutError("read timed out"), __import__("http.client").client.RemoteDisconnected("x")])
+def test_connection_dropped_mid_response_is_an_outage(monkeypatch, exc):
+    """urllib wraps errors while SENDING in URLError, not while reading the response: those must still surface as
+    YouTrackError so the CLI queues the change (root cause of the old flaky outage test, CI windows/3.13)."""
+    from agentic_dev import youtrack
+
+    def boom(*a, **k):
+        raise exc
+    monkeypatch.setenv("YOUTRACK_TOKEN", "x")
+    monkeypatch.setattr(youtrack.urllib.request, "urlopen", boom)
+    with pytest.raises(youtrack.YouTrackError, match="interrumpida"):
+        youtrack.Client("http://127.0.0.1:9")._req("POST", "/api/issues", body={"a": 1})

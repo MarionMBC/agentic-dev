@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -63,10 +64,15 @@ class Client:
                 raw = r.read().decode("utf-8") or "null"
                 return json.loads(raw)
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:300]
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except (OSError, http.client.HTTPException):
+                detail = ""
             raise YouTrackError(f"HTTP {e.code} {method} {path}: {redact(detail)}") from None
         except urllib.error.URLError as e:
             raise YouTrackError(f"sin conexión a {self.url}: {e.reason}") from None
+        except (OSError, http.client.HTTPException) as e:  # reset/aborted/timeout mid-response: same as an outage
+            raise YouTrackError(f"conexión interrumpida con {self.url}: {type(e).__name__}") from None
 
     def me(self) -> str:
         return self._req("GET", "/api/users/me", {"fields": "login"})["login"]

@@ -107,7 +107,7 @@ def _open_tasks(cwd: str) -> str:
             continue
         tag = "" if st.get("artifact_url") else " · artifact SIN PUBLICAR"
         yt = f" · {st['youtrack_issue']}" if st.get("youtrack_issue") else ""
-        title = "".join(c if c.isprintable() else " " for c in str(st.get("title", "")))[:70]
+        title = "".join(c if c.isprintable() and c not in "«»" else " " for c in str(st.get("title", "")))[:70]
         lines.append(f"- {st.get('id')} [{st.get('state')}] «{title}»{yt}{tag}")
     if not lines:
         return ""

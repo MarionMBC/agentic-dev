@@ -39,7 +39,7 @@ def bin_dir() -> Path:
     if local.is_dir():
         return local
     exe = which("agentic-dev")
-    return Path(exe).parent if exe else local
+    return Path(exe).parent if _safe_exe(exe) else local
 
 
 _UNSAFE = set('$`"%')
@@ -52,11 +52,11 @@ def _safe_exe(p: str | None) -> bool:
     if not p:
         return False
     path = Path(p)
-    try:
-        inside_cwd = path.resolve().is_relative_to(Path.cwd().resolve())
+    try:  # the cwd hit of Windows `which` is a file directly in cwd (not anything under it: cwd may be ~)
+        from_cwd = path.resolve().parent == Path.cwd().resolve()
     except OSError:
-        inside_cwd = True
-    return (path.is_absolute() and not inside_cwd and not (_UNSAFE & set(p))
+        from_cwd = True
+    return (path.is_absolute() and not from_cwd and not (_UNSAFE & set(p))
             and "windowsapps" not in p.lower())
 
 
@@ -151,9 +151,11 @@ def _write_settings(sp: Path, settings: dict) -> None:
     if sp.exists() and not bak.exists():
         shutil.copy2(sp, bak)
     tmp = sp.with_name(sp.name + ".tmp-agentic-dev")
-    tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    if sp.exists():
-        shutil.copymode(sp, tmp)
+    mode = (sp.stat().st_mode & 0o777) if sp.exists() else 0o600
+    tmp.unlink(missing_ok=True)  # a leftover temp would keep its old mode
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)  # never readable by others, not even briefly
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, sp)
 
 

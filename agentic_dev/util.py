@@ -78,3 +78,17 @@ def find_root(start: Path | None = None) -> Path:
         if (cand / ".git").exists():
             return cand
     return p
+
+
+def kill_tree(p: subprocess.Popen) -> None:
+    """Terminate a process and all its children (dev servers, npx → node → Chrome)."""
+    if p.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+    else:
+        import signal
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass

@@ -27,20 +27,26 @@ def load_config(root: Path) -> dict:
 
 
 def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | None]:
-    """Fill {files}/{files_csv}/{modules} with the changed source files. (None, reason) when there is nothing to run."""
+    """Fill {files}/{files_csv}/{modules}/{changed} with the changed files. (None, reason) when there is nothing to
+    run. Paths with shell metacharacters are never spliced into the command: they are listed in the reason."""
     if not any(ph in cmd for ph in quality.PLACEHOLDERS):
         return cmd, None
-    changed = quality.changed_files(root, base)
+    ref, problem = quality.resolve_base(root, base)
+    if problem:
+        return None, problem
     if "{changed}" in cmd:
-        if not changed:
-            return None, f"sin archivos cambiados respecto de {base or 'HEAD'}"
-        return quality.expand_placeholders(cmd, [], changed), None
-    files = quality.changed_sources(root, base)
-    if "{modules}" in cmd:
-        files = [f for f in files if f.endswith(".py")]
-    if not files:
-        return None, f"sin archivos fuente cambiados respecto de {base or 'HEAD'}"
-    return quality.expand_placeholders(cmd, files), None
+        paths = quality.changed_files(root, ref)
+    else:
+        paths = quality.changed_sources(root, ref)
+        if "{modules}" in cmd:
+            paths = [f for f in paths if f.endswith(".py")]
+    safe, unsafe = quality.split_safe(paths)
+    note = f" · omitidos por nombre con metacaracteres de shell (revisar a mano): {', '.join(unsafe)}" if unsafe else ""
+    if not safe:
+        return None, f"sin archivos cambiados respecto de {ref or 'HEAD'}{note}"
+    if "{changed}" in cmd:
+        return quality.expand_placeholders(cmd, [], safe), note.lstrip(" ·") or None
+    return quality.expand_placeholders(cmd, safe), note.lstrip(" ·") or None
 
 
 def _mutation_verdict(root: Path, r: dict, cfg: dict, started: float) -> None:
@@ -74,6 +80,8 @@ def run_gates(root: Path, only: list[str] | None = None, timeout: int = 1200, ba
         started = time.time()
         r = run(cmd, root, timeout=timeout)
         r["status"] = "passed" if r["ok"] else "failed"
+        if why:
+            r["note"] = why
         if gate == "mutation":
             _mutation_verdict(root, r, cfg, started)
         results["gates"][gate] = r
@@ -94,6 +102,8 @@ def gates_markdown(res: dict) -> str:
                           + (f" · reporte `{m['report']}`" if m.get("report") else "")]
         if g.get("reason") and g["status"] == "failed":
             lines += ["", f"**{name}**: {g['reason']}"]
+        if g.get("note"):
+            lines += ["", f"**{name}** — {g['note']}"]
     for name, g in res["gates"].items():
         if g["status"] == "failed":
             lines += ["", f"## {name} — salida (últimas líneas, redactada)", "", "```", g["output_tail"], "```"]

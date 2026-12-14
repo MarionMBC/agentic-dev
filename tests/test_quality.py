@@ -95,12 +95,12 @@ def test_changed_sources_includes_committed_since_base(repo):
 
 
 def test_expand_placeholders_quotes_paths():
-    files = ["src/a b.ts", "src/c.py"]
+    files = ["src/a b.ts", "src/c.py", "-weird.ts"]
     out = quality.expand_placeholders("x {files} | y --mutate {files_csv} | z {modules}", files)
     q = (lambda s: f'"{s}"') if os.name == "nt" else (lambda s: f"'{s}'")
-    assert q("src/a b.ts") in out
-    assert "--mutate " + q("src/a b.ts,src/c.py") in out
-    assert out.endswith("c.*")  # src. prefix dropped: mutmut names modules from the package root
+    assert q("src/a b.ts") in out and q("./-weird.ts") in out  # always quoted; leading '-' never reads as a flag
+    assert "--mutate " + q("src/a b.ts,src/c.py,-weird.ts") in out
+    assert out.endswith(q("c.*"))  # src. prefix dropped: mutmut names modules from the package root
 
 
 def _gates_cfg(root: Path, cmds: dict, quality_cfg: dict | None = None) -> None:
@@ -179,7 +179,7 @@ def test_long_file_lists_collapse_to_directories(monkeypatch):
     out = quality.expand_placeholders("x {files} | y {files_csv}", files)
     assert "file_3" not in out and "src/feature" in out and "src/feature/**" in out and "lib/**" in out
     mods = quality.expand_placeholders("m {modules}", [f"pkg/sub/mod_{i}.py" for i in range(10)])
-    assert mods == "m pkg.*"
+    assert mods == "m " + ('"pkg.*"' if os.name == "nt" else "'pkg.*'")  # quoted: no shell glob expansion
 
 
 def test_gate_order_has_structural_and_mutation():
@@ -253,3 +253,94 @@ def test_visual_markdown_without_lighthouse_keeps_columns():
         {"vp": "desktop", "path": "/", "ok": True, "consoleErrors": 0, "pageErrors": 0, "httpErrors": 0,
          "overflow": False, "shot": "a.png", "a11ySerious": 0, "a11yTotal": 0}]}])
     assert "Lighthouse P/A/BP/SEO" not in md and "| 0/0 | a.png |" in md
+
+
+# ------------------------------------------------------------------ review round 1 regressions (no mocks)
+def test_shell_metacharacter_file_names_are_never_spliced(repo, tmp_path_factory):
+    marker = tmp_path_factory.mktemp("m") / "pwned"
+    evil = ["x&whoami&.py", "x&echo PWN>marker&.py", "y%USERNAME%.py", "z|w.py", "q;echo $(id).py"]
+    for name in evil:
+        try:
+            (repo / "src" / name).write_text("", encoding="utf-8")
+        except OSError:
+            pass  # name not allowed by this filesystem
+    (repo / "src" / "ok.py").write_text("", encoding="utf-8")
+    script = repo.parent / f"echo_{repo.name}.py"
+    script.write_text("import sys, json; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    _gates_cfg(repo, {"structural": f'"{sys.executable}" "{script}" {{changed}}'})
+    g = gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]
+    assert g["status"] == "passed"
+    assert json.loads(g["output_tail"].splitlines()[-1]) == ["src/ok.py"]
+    assert "omitidos por nombre" in g["note"] and not marker.exists() and not (repo / "src" / "marker").exists()
+
+
+def test_non_ascii_paths_are_kept(repo):
+    (repo / "pruebas").mkdir()
+    (repo / "pruebas" / "señal.test.ts").write_text("", encoding="utf-8")
+    (repo / "src" / "módulo café.py").write_text("", encoding="utf-8")
+    assert sorted(quality.changed_files(repo, "main")) == ["pruebas/señal.test.ts", "src/módulo café.py"]
+    assert quality.changed_sources(repo, "main") == ["src/módulo café.py"]
+
+
+def test_invalid_base_is_reported_not_treated_as_clean(repo):
+    (repo / "src" / "a.py").write_text("x = 9\n", encoding="utf-8")
+    _gates_cfg(repo, {"mutation": "echo {files}"})
+    g = gates.run_gates(repo, only=["mutation"], base="develop")["gates"]["mutation"]
+    assert g["status"] == "skipped" and "base inválida" in g["reason"]
+    _git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD")  # only the remote branch exists
+    assert quality.resolve_base(repo, "develop") == ("origin/develop", None)
+
+
+def test_mutation_tool_output_is_not_task_code(repo):
+    for d in ("mutants/src", ".stryker-tmp/x", "reports/mutation"):
+        (repo / d).mkdir(parents=True)
+        (repo / d / "m.py").write_text("", encoding="utf-8")
+    assert quality.changed_files(repo, "main") == []
+
+
+@pytest.mark.parametrize("path,is_test", [
+    ("Tests/UnitTests/FooTests.cs", True), ("src/main/java/FooTest.java", True), ("app/login.cy.ts", True),
+    ("src/__fixtures__/data.ts", True), ("src/Testing.cs", False), ("src/latest.ts", False), ("src/contest.py", False),
+])
+def test_test_file_detection(path, is_test):
+    assert bool(quality._TEST_RX.search(path)) is is_test
+
+
+def _fake_npx(tmp_path, body: str) -> list[str]:
+    script = tmp_path / "fake_lighthouse.py"
+    script.write_text("import sys, json, time\n"
+                      "out = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output-path='))\n" + body,
+                      encoding="utf-8")
+    return [sys.executable, str(script)]
+
+
+def test_lighthouse_never_scores_a_stale_report(tmp_path, monkeypatch):
+    out = tmp_path / "lh.json"
+    out.write_text(json.dumps({"categories": {c: {"score": 1} for c in quality.LIGHTHOUSE_CATEGORIES}}), encoding="utf-8")
+    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, "print('Error: Chrome not found', file=sys.stderr); sys.exit(1)\n"))
+    r = quality.lighthouse_run("http://x/?a=1&b=2", out, False, None)
+    assert "scores" not in r and "Chrome not found" in r["error"] and not out.exists()
+
+
+def test_lighthouse_nonzero_exit_with_report_is_an_error(tmp_path, monkeypatch):
+    body = "json.dump({'categories': {}}, open(out, 'w')); sys.exit(2)\n"
+    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    assert "scores" not in quality.lighthouse_run("http://x/", tmp_path / "lh.json", True, None)
+
+
+def test_lighthouse_url_with_ampersand_reaches_the_tool_intact(tmp_path, monkeypatch):
+    body = ("url = sys.argv[3]\n"
+            "json.dump({'categories': {c: {'score': 0.5} for c in ['performance','accessibility','best-practices','seo']},"
+            " 'finalUrl': url}, open(out, 'w'))\n")
+    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    out = tmp_path / "lh.json"
+    r = quality.lighthouse_run("http://x/buscar?a=1&b=2", out, False, None)
+    assert r["scores"]["seo"] == 0.5 and json.loads(out.read_text(encoding="utf-8"))["finalUrl"] == "http://x/buscar?a=1&b=2"
+
+
+def test_lighthouse_timeout_kills_the_process_tree(tmp_path, monkeypatch):
+    body = "import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)\n"
+    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    t = time.time()
+    r = quality.lighthouse_run("http://x/", tmp_path / "lh.json", False, None, timeout=3)
+    assert "timeout" in r["error"] and time.time() - t < 30  # grandchild holding the pipes must not block us

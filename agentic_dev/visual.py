@@ -1,17 +1,17 @@
 """Visual QA driver: optionally start the dev server, capture evidence with Playwright, tear down."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import signal
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
 
 from . import quality
-from .util import redact
+from .util import kill_tree, redact
 
 ANSI = re.compile(r"\[[0-9;]*[A-Za-z]")
 VISUAL_DIR = Path(os.environ.get("AGENTIC_DEV_VISUAL_DIR") or Path(__file__).resolve().parent.parent / "visual")
@@ -23,15 +23,6 @@ def _reachable(url: str) -> bool:
             return r.status < 500
     except Exception as e:
         return getattr(e, "code", 0) and e.code < 500
-
-
-def _kill_tree(p: subprocess.Popen) -> None:
-    if p.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-    else:
-        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
 
 
 def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
@@ -84,7 +75,7 @@ def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[
         return {**info, "url": url, **summary}
     finally:
         if server:
-            _kill_tree(server)
+            kill_tree(server)
 
 
 def _lighthouse(url: str, out_dir: Path, label: str, summary: dict, mode: str, minimums: dict | None) -> None:
@@ -95,7 +86,8 @@ def _lighthouse(url: str, out_dir: Path, label: str, summary: dict, mode: str, m
         desktop = pg.get("vp") == "desktop"
         key = (pg["path"], desktop)
         if key not in done:
-            slug = re.sub(r"[^\w-]+", "_", pg["path"].strip("/")) or "root"
+            slug = (re.sub(r"[^\w-]+", "_", pg["path"].strip("/"))[:40] or "root") + "-" + \
+                hashlib.sha1(pg["path"].encode()).hexdigest()[:6]  # unique per path: '/' vs '/root', '/a/b' vs '/a_b'
             out_json = out_dir / f"{label}-lighthouse-{'desktop' if desktop else 'mobile'}-{slug}.json"
             done[key] = quality.lighthouse_run(url.rstrip("/") + pg["path"], out_json, desktop, chrome)
         lh = done[key]

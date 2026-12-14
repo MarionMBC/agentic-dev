@@ -16,14 +16,16 @@
   se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
 - El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
   vence antes del `--timeout` se rechaza con instrucciones.
-- Endurecimiento: `--read-only` con tmpfs, `.git/config` y `.git/hooks` en solo lectura, settings de hooks en solo
-  lectura, y guard con `/usr/bin/python3 -I` (no se puede reemplazar plantando un paquete).
+- Endurecimiento: `--read-only` con tmpfs. `.git` es su propio punto de montaje, así que `mv .git` falla; su config
+  y sus hooks, también los de los submódulos, van en solo lectura. El settings de hooks también va en solo lectura, y
+  el guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete.
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.
-- Guard: lectura de secretos analizada por segmentos y tokens. `.credentials.json` cuenta como secreto con cualquier
-  verbo, y también se bloquean Grep/Glob sobre la carpeta de config (o sus ancestros) y los filtros `*.env`/`.cred*`.
-  `cp .env.example .env` y `python x.py > .env.test` siguen permitidos.
+- Guard: la lectura de secretos se detecta aunque vaya detrás de envoltorios (`sudo`, `env`, `xargs`, `$(…)`) y en
+  código inline (`python -c`, `node -e`), y cubre más verbos (base64, jq, tar, curl `@.env`, sort, source…). Las
+  credenciales de Claude están bloqueadas con cualquier verbo, al igual que la carpeta de config (con Bash, `cd`, `cp`
+  o Grep/Glob). Siguen permitidos `cp .env.example .env` y las redirecciones `> .env`.
 - `security-ai` respeta `workers.isolation`, y una `.agent/config.json` inválida da un error claro en vez de un traceback.
 - `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
 

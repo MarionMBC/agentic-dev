@@ -264,7 +264,7 @@ digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
-| el repo en `/work` (lectura y escritura), con `.git/config` y `.git/hooks` en **solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| el repo en `/work` (lectura y escritura); `.git` es un montaje propio (no se puede mover) con su config y sus hooks (también los de submódulos) en **solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
 | solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
 | el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
 

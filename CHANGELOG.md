@@ -11,6 +11,10 @@
   - symlinks;
   - nombres equivalentes a `.git`;
   - rutas que el host ejecuta (`.claude/`, `.mcp.json`, `.vscode/`, `.gitmodules`, hooks…);
+  - nombres que Windows no conserva (punto o espacio final, 8.3, dispositivos);
+  - todo `.agent/` salvo `.agent/artifacts/<tarea>/`;
+  - archivos nuevos ignorados por git, `__pycache__`/`*.pyc`/`*.pth` y dependencias;
+  - renombres solo de mayúsculas, y escrituras a través de symlinks o junctions del host;
   - el estado de las tareas;
   - los archivos que el host cambió durante la corrida.
 

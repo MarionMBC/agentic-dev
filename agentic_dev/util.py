@@ -28,6 +28,16 @@ def redact(text: str) -> str:
     return text
 
 
+def is_link_like(p: Path) -> bool:
+    """A symlink, or on Windows any reparse point (junctions, which Path.is_symlink() does not report)."""
+    import stat as _stat
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    return _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def safe_write(path: Path, text: str | bytes, root: Path | None = None, refuse_links: bool = True) -> None:
     """Write `text` to `path` never following a symlink: a sandboxed worker controls the repo (and .agent/) and could
     plant `report.md -> ~/.bashrc` for the host to write through. Refuses symlinks on the path (from `root` down) and
@@ -43,8 +53,8 @@ def safe_write(path: Path, text: str | bytes, root: Path | None = None, refuse_l
             raise OSError(f"fuera de {root}: {path}") from None
         parts = [p for p in parts if p == root or root in p.parents]
     for p in parts if refuse_links else []:
-        if p.is_symlink():
-            raise OSError(f"symlink en la ruta, no se escribe: {p}")
+        if is_link_like(p):
+            raise OSError(f"symlink o junction en la ruta, no se escribe: {p}")
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as fh:

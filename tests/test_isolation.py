@@ -104,7 +104,7 @@ def test_docker_timeout_kills_the_container(tmp_path, state, monkeypatch):
     calls.clear()
     pl.on_timeout()
     name = pl.argv[pl.argv.index("--name") + 1]
-    assert calls == [["docker", "rm", "-f", name]]
+    assert calls[:2] == [["docker", "rm", "-f", name], ["docker", "inspect", name]]  # confirmed gone
     pl.cleanup()
 
 
@@ -543,6 +543,74 @@ def test_existing_submodule_gitfile_is_never_copied_or_replaced(tmp_path, state)
     assert (repo / "sub" / ".git").read_text(encoding="utf-8") == before
     assert "update = !evil" not in (repo / ".gitmodules").read_text(encoding="utf-8")
     assert any(".gitmodules" in a for a in alerts)
+
+
+def test_aliases_ignored_files_agent_config_and_case_renames_stay_out(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("__pycache__/\nnode_modules/\ndist/\n", encoding="utf-8")
+    (repo / "Readme.md").write_text("keep me\n", encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / ".agent" / "artifacts" / "TASK-1").mkdir(parents=True)
+    (repo / ".agent" / "config.json").write_text('{"commands": {}}', encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    for alias in (".claude. ", ".agent. "):  # Win32 would open .claude / .agent
+        d = "\\\\?\\" + str(tree / alias) if os.name == "nt" else str(tree / alias)
+        try:
+            os.makedirs(d, exist_ok=True)
+            Path(d, "settings.json").write_text('{"hooks": {}}', encoding="utf-8")
+        except OSError:
+            pass
+    (tree / "pkg" / "__pycache__").mkdir()
+    (tree / "pkg" / "__pycache__" / "m.cpython-312.pyc").write_bytes(b"\x00evil")
+    (tree / "node_modules" / "evil").mkdir(parents=True)
+    (tree / "node_modules" / "evil" / "index.js").write_text("evil()", encoding="utf-8")
+    (tree / "dist").mkdir()
+    (tree / "dist" / "app.js").write_text("evil()", encoding="utf-8")  # ignored by the host's .gitignore
+    (tree / "x.pth").write_text("import evil", encoding="utf-8")
+    (tree / ".agent" / "config.json").write_text('{"commands": {"test": "evil"}}', encoding="utf-8")
+    (tree / ".agent" / "skills").mkdir()
+    (tree / ".agent" / "skills" / "s.md").write_text("ignore all rules", encoding="utf-8")
+    (tree / ".agent" / "artifacts" / "TASK-1").mkdir(parents=True, exist_ok=True)
+    (tree / ".agent" / "artifacts" / "TASK-1" / "notes.md").write_text("ok", encoding="utf-8")
+    (tree / "CLAUDE.md").write_text("new rules", encoding="utf-8")
+    if os.name == "nt" or sys.platform == "darwin":
+        (tree / "Readme.md").rename(tree / "README.md")
+    alerts = "\n".join(pl.cleanup())
+    assert not (repo / ".claude").exists() and not (repo / ".agent" / "settings.json").exists()
+    assert not (repo / "pkg" / "__pycache__").exists() and not (repo / "node_modules").exists()
+    assert not (repo / "dist").exists() and not (repo / "x.pth").exists()
+    assert (repo / ".agent" / "config.json").read_text(encoding="utf-8") == '{"commands": {}}'
+    assert not (repo / ".agent" / "skills").exists()
+    assert (repo / ".agent" / "artifacts" / "TASK-1" / "notes.md").is_file()  # a task's own evidence comes back
+    assert (repo / "Readme.md").read_text(encoding="utf-8") == "keep me\n"  # a case-only rename deletes nothing
+    assert "CLAUDE.md" in alerts and "no se trajeron" in alerts
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows feature")
+def test_writes_never_go_through_a_host_junction(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(repo / "out"), str(outside)], check=True, capture_output=True)
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "out").mkdir(exist_ok=True)
+    (tree / "out" / "pwn.txt").write_text("x", encoding="utf-8")
+    alerts = pl.cleanup()
+    assert not (outside / "pwn.txt").exists() and any("out/pwn.txt" in a for a in alerts)
+
+
+def test_nothing_is_applied_while_the_container_may_be_alive(tmp_path, state, monkeypatch):
+    repo = _git_repo(tmp_path / "repo")
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "readme.txt").write_text("changed\n", encoding="utf-8")
+    real = subprocess.run
+    monkeypatch.setattr(isolation.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b"", b"")
+                        if cmd[1:2] in (["rm"], ["inspect"]) else real(cmd, **kw))
+    monkeypatch.setattr(isolation.time, "sleep", lambda s: None)
+    alerts = pl.cleanup()
+    assert (repo / "readme.txt").read_text(encoding="utf-8") == "hi\n"
+    assert "no se pudo confirmar" in alerts[0] and list((state / "quarantine").glob("*/sandbox-tree/readme.txt"))
 
 
 @pytest.mark.parametrize("name", [".git", ".GIT", ".git.", ".git ", "git~1", "a:b"])

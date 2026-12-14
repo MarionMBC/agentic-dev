@@ -291,8 +291,20 @@ error.
   - rutas que el host ejecuta o en las que confía sin pedirlo: `.claude/`, `.mcp.json`, `.vscode/`, `.idea/`,
     `.devcontainer/`, `.husky/`, `.githooks/`, `.envrc`, `.gitmodules`, `.pre-commit-config.yaml`, `lefthook.yml`,
     y el estado, los gates, la seguridad y los veredictos de las tareas en `.agent/`;
-  - nombres de secretos (`.env`, `*.pem`, `id_rsa`…);
+  - nombres de secretos (`.env`, `*.pem`, `id_rsa`, `.npmrc`, `service-account*.json`…) y `*.pth`;
+  - nombres que Windows no conserva tal cual (punto o espacio final, `~1`, `CON`/`NUL`…): `.claude.` abre `.claude`;
+  - en `.agent/` (ignorado por git, así que nunca aparece en un diff), todo salvo la evidencia de las tareas en
+    `.agent/artifacts/<tarea>/`: `config.json` define los comandos de los gates, y las skills y el contexto guían al
+    orquestador;
+  - archivos nuevos que tu `.gitignore` ignora, y `__pycache__`/`*.pyc`/dependencias a cualquier profundidad (no se
+    verían en `git diff`; un `.pyc` fabricado correría en tus gates): se descartan con una alerta resumida;
+  - renombres que solo cambian mayúsculas en un disco que no las distingue (no se borra nada);
+  - escrituras que en el host pasarían por un symlink o una junction;
   - archivos que tú cambiaste en el host durante la corrida: gana tu versión.
+
+  Cambios a `CLAUDE.md`/`AGENTS.md` se aplican con una alerta (la próxima sesión los lee: revisa el diff). Antes de
+  traer nada se confirma que el contenedor ya no existe; si no se puede, no se aplica nada y la copia queda en la
+  cuarentena. Si `.git/config` tiene credenciales, se avisa: el contenedor lo ve en solo lectura y tiene red.
 
   Si un worker tenía que tocar una de esas rutas a propósito, el cambio está en la cuarentena para copiarlo a mano.
 - **Git**: el `.git` del host entra en solo lectura, para `git log` y `git diff`. El worker no commitea: commitea el

@@ -55,5 +55,5 @@ def test_task_merge_records_ledger_in_message_and_note(tmp_path, monkeypatch):
     body = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=root, capture_output=True, text=True).stdout
     assert f"@ {head}" in body and f"antes del merge: {base}" in body and "git revert -m 1" in body
     assert "artifact: https://claude.ai/artifact/abc" in body
-    note = subprocess.run(["git", "notes", "show", "HEAD"], cwd=root, capture_output=True, text=True).stdout
+    note = subprocess.run(["git", "notes", "--ref", "agentic-ledger", "show", "HEAD"], cwd=root, capture_output=True, text=True).stdout
     assert f"git revert -m 1 {st['merge_commit']}" in note and st["merge_rollback"] == base

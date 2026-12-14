@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import subprocess
 import os
 import sys
 from pathlib import Path
@@ -182,16 +183,39 @@ def test_otel_merge_set_idempotent_and_off():
     assert claude_setup.merge_otel(settings, "off") == []
 
 
+def test_otel_refuses_plain_http_to_a_remote_collector():
+    with pytest.raises(ValueError, match="sin TLS"):
+        claude_setup.otel_env("http://collector.example.com:4318")
+    for ok in ("http://localhost:4318", "http://127.0.0.1:4318", "http://[::1]:4318", "https://otel.example.com"):
+        assert claude_setup.otel_env(ok)["OTEL_EXPORTER_OTLP_ENDPOINT"] == ok
+
+
+def test_ccusage_gets_a_minimal_env_and_runs_outside_the_repo(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(costs, "_npx", lambda arg: ["npx"])
+    monkeypatch.setattr(costs, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setenv("YOUTRACK_TOKEN", "secret")
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org/")
+
+    def run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 1, b"", (str(costs.Path.home()) + "/x: boom").encode())
+    monkeypatch.setattr(costs.subprocess, "run", run)
+    err = costs.ccusage("daily", dirs=[tmp_path])["error"]
+    assert "YOUTRACK_TOKEN" not in seen["env"] and "NPM_CONFIG_REGISTRY" in seen["env"]
+    assert seen["cwd"] == tmp_path / "state" and "~/x: boom" in err and str(costs.Path.home()) not in err
+
+
 def test_otel_never_overrides_manual_telemetry_or_bad_endpoints():
     manual = {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "console"}}
     with pytest.raises(ValueError, match="a mano"):
-        claude_setup.merge_otel(manual, "http://collector:4318")
+        claude_setup.merge_otel(manual, "http://localhost:4318")
     assert claude_setup.merge_otel(manual, "off") == [] and manual["env"]["OTEL_METRICS_EXPORTER"] == "console"
     endpoint_only = {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://mine:4318"}}  # no enable flag, still manual
     with pytest.raises(ValueError, match="a mano"):
-        claude_setup.merge_otel(endpoint_only, "http://collector:4318")
-    same = {"env": dict(claude_setup.otel_env("http://collector:4318"))}  # identical, but typed by hand
-    assert claude_setup.merge_otel(same, "http://collector:4318") == [] and claude_setup.OTEL_MARK not in same["env"]
+        claude_setup.merge_otel(endpoint_only, "http://localhost:4318")
+    same = {"env": dict(claude_setup.otel_env("http://localhost:4318"))}  # identical, but typed by hand
+    assert claude_setup.merge_otel(same, "http://localhost:4318") == [] and claude_setup.OTEL_MARK not in same["env"]
     assert claude_setup.merge_otel(same, "off") == [] and same["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
     partial = {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1"}}  # user's flag kept on `off`, only ours removed
     claude_setup.merge_otel(partial, "http://[::1]:4318")
@@ -224,7 +248,7 @@ def test_install_still_installs_hooks_when_otel_is_refused(tmp_path, monkeypatch
     monkeypatch.setattr(claude_setup, "merge_settings", lambda s, p: (s.setdefault("hooks", {"Stop": []}), ["hook Stop"])[1])
     monkeypatch.setattr(claude_setup, "BIN_FILES", [])
     monkeypatch.setattr(claude_setup, "FILES", {})
-    lines = claude_setup.install(otel="http://collector:4318")
+    lines = claude_setup.install(otel="http://localhost:4318")
     saved = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
     assert "hooks" in saved and saved["env"] == {"OTEL_METRICS_EXPORTER": "console"}
     assert any("OTel no aplicado" in line for line in lines)

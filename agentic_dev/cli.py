@@ -240,6 +240,8 @@ def merge_blocking_dirty(root: Path, branch: str, base: str) -> list[str]:
     return sorted(set(staged) | {f for f in dirty if f in touched})
 
 
+LEDGER_REF = "agentic-ledger"  # `git log --notes=agentic-ledger` shows each merge's ledger
+
 def _task_merge(root: Path, st: dict, push: bool) -> int:
     name, base = st.get("branch"), st.get("branch_base") or _integration_branch(root)
     if not name:
@@ -271,7 +273,9 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
     st["merge_commit"] = _git(root, "rev-parse", "--short", "HEAD")
     st["merge_rollback"] = rollback
     # the exact hash only exists after the commit: a git note carries the copy-paste revert command
-    ncode, nout = _gitc(root, "notes", "add", "-f", "-m", ledger.replace("<este merge>", st["merge_commit"]), "HEAD")
+    # own notes ref: pushing it never publishes other notes the user keeps in refs/notes/commits
+    ncode, nout = _gitc(root, "notes", "--ref", LEDGER_REF, "add", "-f", "-m",
+                        ledger.replace("<este merge>", st["merge_commit"]), "HEAD")
     msg = f"merge {st['merge_commit']} en {base} · rollback {rollback} · revertir: git revert -m 1 {st['merge_commit']}"
     if ncode != 0:
         msg += f" · git note FALLÓ (el ledger queda solo en el mensaje del merge): {nout[-200:]}"
@@ -280,9 +284,10 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
         msg += " · push ok" if code == 0 else f" · push FALLÓ: {out[-300:]}"
         _gitc(root, "push", "origin", name)
         if ncode == 0:
-            code, out = _gitc(root, "push", "origin", "refs/notes/commits")
+            code, out = _gitc(root, "push", "origin", f"refs/notes/{LEDGER_REF}")
             if code != 0:  # remote notes diverged (another machine): never force, report
-                msg += f" · push de notes FALLÓ (`git fetch origin refs/notes/commits:refs/notes/origin && git notes merge refs/notes/origin`): {out[-200:]}"
+                msg += (f" · push de notes FALLÓ (`git fetch origin refs/notes/{LEDGER_REF}:refs/notes/ledger-origin && "
+                        f"git notes --ref {LEDGER_REF} merge refs/notes/ledger-origin`): {out[-200:]}")
     taskstate.save(root, st)
     if st.get("youtrack_issue"):
         m = youtrack.push(root, st, "comment", text=f"[{st['id']}] Mergeado por agentic-dev: {msg}. Rama {name}. "

@@ -45,6 +45,12 @@ def claude_config_dirs() -> list[Path]:
     return out
 
 
+_CCUSAGE_ENV = {"PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+                "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "TZ", "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME", "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
+_MAX_LINE = 5 * 1024 * 1024  # a transcript line bigger than this (pasted blobs) is skipped, not parsed
+
+
 def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = None, timeout: int = 300) -> dict:
     """`ccusage claude <daily|session> --json --offline`: Claude Code transcripts only, bundled prices, no network.
     {"error"} on any failure (never a partial result)."""
@@ -57,10 +63,13 @@ def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = Non
     cmd = [*npx, "-y", f"ccusage@{CCUSAGE_PIN}", "claude", report, "--json", "--offline"]
     if since:
         cmd += ["--since", since.replace("-", "")]
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": ",".join(str(d) for d in dirs),
-           "DO_NOT_TRACK": "1", "CCUSAGE_TELEMETRY_DISABLED": "1"}  # belt and braces next to --offline
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
+    # third-party npm package: only what node/npx need, never the caller's tokens
+    env = {k: v for k, v in os.environ.items() if k.upper() in _CCUSAGE_ENV or k.upper().startswith("NPM_CONFIG_")}
+    env.update({"CLAUDE_CONFIG_DIR": ",".join(str(d) for d in dirs),
+                "DO_NOT_TRACK": "1", "CCUSAGE_TELEMETRY_DISABLED": "1"})  # belt and braces next to --offline
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:  # cwd outside any repo: a project's node_modules/.bin can't stand in for the pinned package
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env, cwd=STATE_DIR)
     except subprocess.TimeoutExpired:
         return {"error": f"ccusage timeout {timeout}s"}
     except OSError as e:
@@ -72,7 +81,8 @@ def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = Non
     if isinstance(data, dict):
         return data
     tail = (p.stderr or p.stdout).decode("utf-8", "replace").strip().splitlines()
-    return {"error": f"ccusage exit {p.returncode}: {tail[-1][:200] if tail else 'sin salida'}"}
+    last = tail[-1][:200].replace(str(Path.home()), "~") if tail else "sin salida"  # ends up in published costs.md
+    return {"error": f"ccusage exit {p.returncode}: {last}"}
 
 
 def _transcripts(dirs: list[Path]) -> list[tuple[str, Path]]:
@@ -112,7 +122,7 @@ def _mentions_task(f: Path, task_id: bytes, repo_root: Path) -> bool:
     root = _norm(str(repo_root.resolve())).rstrip("/")
     with f.open("rb") as fh:
         for line in fh:
-            if b'"tool_use"' not in line or task_id not in line:
+            if len(line) > _MAX_LINE or b'"tool_use"' not in line or task_id not in line:
                 continue
             try:
                 entry = json.loads(line)

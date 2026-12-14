@@ -168,6 +168,10 @@ def otel_env(endpoint: str) -> dict[str, str]:
     if not re.fullmatch(r"https?://([\w.-]+|\[[0-9a-fA-F:]+\])(:\d+)?(/[\w./-]*)?", endpoint):
         raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta]; IPv6 entre "
                          "corchetes)")
+    host = re.match(r"https?://(\[[^\]]+\]|[^/:]+)", endpoint).group(1).strip("[]").lower()
+    if endpoint.startswith("http://") and host not in ("localhost", "127.0.0.1", "::1") and not host.startswith("127."):
+        raise ValueError(f"endpoint OTLP remoto sin TLS: {endpoint!r} (las métricas llevan cuenta y organización; "
+                         "usa https:// o un collector local)")
     return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",
             "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/")}
 

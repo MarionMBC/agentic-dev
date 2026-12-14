@@ -42,3 +42,18 @@ def test_staged_changes_block(tmp_path):
     (root / "foreign.env.local").write_text("staged\n")
     _g(root, "add", "foreign.env.local")
     assert cli.merge_blocking_dirty(root, "agentic/TASK-001", "develop") == ["foreign.env.local"]
+
+
+def test_task_merge_records_ledger_in_message_and_note(tmp_path, monkeypatch):
+    root = _repo(tmp_path)
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+    base = subprocess.run(["git", "rev-parse", "--short", "develop"], cwd=root, capture_output=True, text=True).stdout.strip()
+    monkeypatch.setattr(cli.taskstate, "save", lambda root, st: None)
+    st = {"id": "TASK-001", "title": "x", "branch": "agentic/TASK-001", "branch_base": "develop",
+          "artifact_url": "https://claude.ai/artifact/abc"}
+    assert cli._task_merge(root, st, push=False) == 0
+    body = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=root, capture_output=True, text=True).stdout
+    assert f"@ {head}" in body and f"antes del merge: {base}" in body and "git revert -m 1" in body
+    assert "artifact: https://claude.ai/artifact/abc" in body
+    note = subprocess.run(["git", "notes", "show", "HEAD"], cwd=root, capture_output=True, text=True).stdout
+    assert f"git revert -m 1 {st['merge_commit']}" in note and st["merge_rollback"] == base

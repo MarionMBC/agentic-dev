@@ -98,7 +98,13 @@ def collect() -> dict:
                                       capture_output=True, text=True, timeout=20).stdout.splitlines()
     except Exception:
         improvements = []
+    from . import costs
+    try:
+        cc = json.loads(costs.CACHE.read_text(encoding="utf-8")) if costs.CACHE.exists() else None
+    except (ValueError, OSError):
+        cc = None
     return {"generated": now_iso(), "tasks": tasks, "workers": _jsonl(STATE_DIR / "workers.jsonl", 40),
+            "workers_total": costs.worker_costs(workers_log=STATE_DIR / "workers.jsonl"), "claude_costs": cc,
             "audit": _jsonl(STATE_DIR / "audit.log", 60),
             "improvements": [dict(zip(("sha", "date", "subject"), l.split("\x1f"))) for l in improvements if "\x1f" in l]}
 
@@ -131,8 +137,11 @@ def render_main(data: dict) -> str:
     k = {"Tareas": len(t), "Hechas": len(done), "Features": sum(x["kind"] == "feature" for x in done),
          "Fixes": sum(x["kind"] == "fix" for x in done), "En curso": sum(x["state"] not in ("DONE", "BLOCKED") for x in t),
          "Bloqueadas": sum(x["state"] == "BLOCKED" for x in t),
-         "Workers Claude": len(data["workers"]),
-         "Costo workers": "$%.2f" % sum((w.get("cost_usd") or 0) for w in data["workers"])}
+         "Workers Claude": data["workers_total"]["runs"],
+         "Costo workers": "$%.2f" % data["workers_total"]["cost_usd"]}
+    cc = data.get("claude_costs")
+    if cc:  # written by `agentic-dev costs` (ccusage); the panel never runs npx itself
+        k[f"Claude Code {cc.get('days')}d"] = "$%.2f" % (cc.get("total_usd") or 0)
     kpis = "".join(f'<div class="kpi"><b>{_e(v)}</b><span>{_e(n)}</span></div>' for n, v in k.items())
     rows = "".join(
         f'<tr data-kind="{_e(x["kind"])}" data-state="{_e(x["state"])}"><td><span class="pill {_e(x["kind"])}">{_e(x["kind"])}</span></td>'

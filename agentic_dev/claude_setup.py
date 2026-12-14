@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -159,7 +160,39 @@ def _write_settings(sp: Path, settings: dict) -> None:
     os.replace(tmp, sp)
 
 
-def install(check: bool = False) -> list[str]:
+OTEL_MARK = "AGENTIC_DEV_OTEL"  # set together with the keys below: `--otel off` removes only what agentic-dev added
+
+
+def otel_env(endpoint: str) -> dict[str, str]:
+    """Claude Code's native OpenTelemetry export (metrics claude_code.cost.usage / token.usage + api_request events)."""
+    if not re.match(r"^https?://[\w.-]+(:\d+)?(/[\w./-]*)?$", endpoint):
+        raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta])")
+    return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/"),
+            OTEL_MARK: "1"}
+
+
+def merge_otel(settings: dict, endpoint: str) -> list[str]:
+    """Set (endpoint) or remove ("off") the OTel env in user settings. Never touches telemetry it did not add."""
+    env = settings.setdefault("env", {})
+    if not isinstance(env, dict):
+        raise ValueError("settings.env no es un objeto")
+    if endpoint == "off":
+        if env.get(OTEL_MARK) != "1":
+            return []
+        for k in otel_env("http://x"):
+            env.pop(k, None)
+        return ["OTel desactivado"]
+    want = otel_env(endpoint)
+    if "CLAUDE_CODE_ENABLE_TELEMETRY" in env and env.get(OTEL_MARK) != "1":
+        raise ValueError("telemetría OTel ya configurada a mano en settings.env: no se pisa")
+    if all(env.get(k) == v for k, v in want.items()):
+        return []
+    env.update(want)
+    return [f"OTel → {want['OTEL_EXPORTER_OTLP_ENDPOINT']}"]
+
+
+def install(check: bool = False, otel: str | None = None) -> list[str]:
     lines = []
     bd = bin_dir()
     for rel in BIN_FILES:
@@ -176,7 +209,7 @@ def install(check: bool = False) -> list[str]:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
         try:
-            changes = merge_settings(settings, prof)
+            changes = merge_settings(settings, prof) + (merge_otel(settings, otel) if otel else [])
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue

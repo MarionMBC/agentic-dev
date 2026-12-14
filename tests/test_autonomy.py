@@ -133,6 +133,7 @@ def test_panel_renders_and_escapes():
     html = panel.render({"generated": "2026-09-24T10:00:00", "improvements": [], "audit": [],
                          "workers": [{"at": "2026-09-24T10:00", "cwd": "/r/app", "label": "implement",
                                       "model": "claude-opus-5-5", "cost_usd": 0.25, "seconds": 20, "turns": 2}],
+                         "workers_total": {"runs": 1, "cost_usd": 0.25, "by_label": {"implement": 0.25}},
                          "tasks": [{"repo": "app", "id": "TASK-001", "title": "<script>x</script> fix chat", "state": "DONE",
                                     "kind": "fix", "level": "verificado", "youtrack": "PROJ-1", "branch": "agentic/TASK-001",
                                     "merge": "abc123", "created": "", "updated": "2026-09-24T10:00", "blocked": None, "report": None}]})

@@ -16,11 +16,21 @@
   mobile y desktop según viewport, una corrida por ruta y factor de forma). Columna P/A/BP/SEO en `visual.md`;
   `strict` falla por debajo de `visual.lighthouse_min`.
 - **e2e Flutter**: discovery propone `patrol test`, `maestro test .maestro` o `flutter test integration_test`.
+- **Rutas seguras en los comandos**: las rutas cambiadas se leen sin escapar (`core.quotePath=false -z`, nombres con
+  tildes incluidos), van siempre entre comillas y se insertan en una sola pasada. Un archivo de código cuyo nombre trae
+  metacaracteres de shell (`& | ^ % ! < > " \` ;`) hace **fallar** el gate (no se verificó: no cuenta como passed); `$`,
+  `#`, `'` y `()[]{}` (rutas de Remix/TanStack) se pasan literales. Un placeholder entre comillas en el comando
+  configurado también falla. Base inválida: se intenta `origin/<base>` y si no existe se informa.
+- Lighthouse corre sin shell (`node npx-cli.js`), borra el reporte anterior antes de correr, trata exit ≠ 0 como error
+  y mata el árbol de procesos al vencer el timeout. Reportes con hash de la ruta en el nombre.
+- El gate `mutation` borra los reportes previos antes de correr; `mutants/`, `.stryker-tmp/` y `reports/mutation/`
+  nunca cuentan como código de la tarea.
 
 ### Corregido
 - Guard: la detección de borrado de repo miraba todo el resto del comando después de `rm -r…` (`rm -rf build; git add .`
-  dentro de un repo se leía como borrar `.`). Ahora solo mira los argumentos del propio `rm` y revisa todos los `rm`
-  de la cadena.
+  dentro de un repo se leía como borrar `.`). Ahora analiza cada segmento de la cadena por separado y reconoce el flag
+  recursivo en cualquier posición (`rm -f -r`, `--recursive`, `Remove-Item <ruta> -Recurse`, `-LiteralPath`, `rd /s`).
+- `rules init` nunca escribe a través de symlinks ni fuera del repo.
 
 ## 2.0.0 — 2026-12-13
 

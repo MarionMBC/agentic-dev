@@ -28,7 +28,7 @@ def redact(text: str) -> str:
     return text
 
 
-def safe_write(path: Path, text: str, root: Path | None = None) -> None:
+def safe_write(path: Path, text: str, root: Path | None = None, refuse_links: bool = True) -> None:
     """Write `text` to `path` never following a symlink: a sandboxed worker controls the repo (and .agent/) and could
     plant `report.md -> ~/.bashrc` for the host to write through. Refuses symlinks on the path (from `root` down) and
     replaces the target atomically (os.replace swaps the name, it does not write through a link)."""
@@ -42,13 +42,16 @@ def safe_write(path: Path, text: str, root: Path | None = None) -> None:
         except ValueError:
             raise OSError(f"fuera de {root}: {path}") from None
         parts = [p for p in parts if p == root or root in p.parents]
-    for p in parts:
+    for p in parts if refuse_links else []:
         if p.is_symlink():
             raise OSError(f"symlink en la ruta, no se escribe: {p}")
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)  # mkstemp creates 0600: keep the permissions a plain write would give
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)

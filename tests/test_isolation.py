@@ -20,6 +20,16 @@ def state(tmp_path, monkeypatch):
     return tmp_path / "state"
 
 
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / "readme.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "readme.txt"], check=True)
+    subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
+                   check=True)
+    return path
+
+
 def _profile(tmp_path: Path, creds: bool = True) -> Path:
     prof = tmp_path / "profile"
     prof.mkdir()
@@ -410,12 +420,12 @@ def test_guard_secret_setup_allowed(cmd):
 
 
 def test_worktree_repo_warns(tmp_path, state, capsys):
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    (repo / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
-    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
+    main = _git_repo(tmp_path / "main")
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(wt)], check=True)
+    pl = isolation.docker_plan(["-p"], wt, _profile(tmp_path), 60, environ={})
     assert "worktree" in capsys.readouterr().err
-    assert not any(a.endswith(":/work/.git") for a in pl.argv)
+    assert not any(a.endswith(":/work/.git:ro") for a in pl.argv)
     pl.cleanup()
 
 
@@ -433,8 +443,7 @@ def test_prune_removes_orphan_settings_files(tmp_path, state):
 
 
 def test_whole_git_dir_is_read_only_and_framework_is_a_copy(tmp_path, state):
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    repo = _git_repo(tmp_path / "repo")
     pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
     mounts = [pl.argv[i + 1] for i, a in enumerate(pl.argv) if a == "-v"]
     assert f"{repo / '.git'}:/work/.git:ro" in mounts  # commondir/gitlinks/alternates cannot be planted
@@ -445,16 +454,34 @@ def test_whole_git_dir_is_read_only_and_framework_is_a_copy(tmp_path, state):
     assert not Path(fw).exists()
 
 
-def test_planted_nested_repo_is_quarantined_after_the_run(tmp_path, state, capsys):
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    (repo / "vendor" / "ok" / ".git").mkdir(parents=True)  # existed before the run: left alone
+@pytest.mark.parametrize("planted", ["sub", "scripts/build/deep", "node_modules/x"])
+def test_planted_nested_repo_is_quarantined_after_the_run(tmp_path, state, capsys, planted):
+    repo = _git_repo(tmp_path / "repo")
+    _git_repo(repo / "vendor" / "ok")  # existed before the run: left alone
     pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
-    (repo / "sub" / ".git").mkdir(parents=True)  # planted by the "worker"
+    _git_repo(repo / planted)  # planted by the "worker", at any depth, inside any folder
     pl.cleanup()
-    assert not (repo / "sub" / ".git").exists()
-    assert list((repo / "sub").glob(".git.quarantined-*")) and (repo / "vendor" / "ok" / ".git").is_dir()
+    assert not (repo / planted / ".git").exists() and (repo / "vendor" / "ok" / ".git").is_dir()
+    assert list((state / "quarantine").glob(f"*/{planted}/.git"))  # kept for inspection, outside the repo
     assert "ALERTA sandbox" in capsys.readouterr().err
+    out = subprocess.run(["git", "-C", str(repo), "add", "-A", "--dry-run"], capture_output=True, text=True).stdout
+    assert ".git" not in out and "160000" not in out
+
+
+@pytest.mark.skipif(os.name != "nt" and not Path("/System").exists(), reason="case-insensitive disk")
+def test_uppercase_git_dir_is_quarantined_too(tmp_path, state, capsys):
+    repo = _git_repo(tmp_path / "repo")
+    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
+    sub = _git_repo(repo / "sub")
+    (sub / ".git").rename(sub / ".GIT")
+    pl.cleanup()
+    assert not (sub / ".GIT").exists() and list((state / "quarantine").glob("*/sub/.GIT"))
+
+
+def test_quarantine_never_passes_silently_when_git_fails(tmp_path, monkeypatch):
+    repo = _git_repo(tmp_path / "repo")
+    monkeypatch.setattr(isolation, "git_view", lambda cwd: (_ for _ in ()).throw(isolation.IsolationError("boom")))
+    assert isolation.quarantine_new(repo, {}, "x") == ["no se pudo revisar el árbol tras la corrida: boom"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
@@ -492,3 +519,32 @@ def test_guard_regexes_are_linear_on_padded_commands():
         t = time.time()
         guard._secret_read(cmd)
         assert time.time() - t < 2, cmd[:20]
+
+
+def test_inline_code_check_has_no_cap():
+    import sys
+    sys.path.insert(0, str(isolation.PKG_ROOT / "hermes" / "plugins" / "agentic-dev"))
+    import guard
+    assert guard._secret_read("echo " + "node " * 100 + "\npython3 -c \"print(open('.env').read())\"")
+    assert guard._secret_read("echo " + "node " * 100 + " python3 -c \"open('.env')\"")
+
+
+def test_env_filter_word_boundary():
+    for filt, exp in (("*.environment.ts", 0), ("*.envelope*", 0), ("*.env", 2), (".env*", 2)):
+        assert claude_worker.hook_main(json.dumps({"tool_name": "Glob", "tool_input": {"pattern": filt}})) == exp, filt
+
+
+def test_reports_in_none_mode_follow_a_legit_symlinked_agent_dir(tmp_path, monkeypatch):
+    real = tmp_path / "real-agent"
+    real.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    try:
+        (repo / ".agent").symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks need privileges here")
+    rec: dict = {}
+    claude_worker._report(repo / ".agent" / "r.md", "ok", repo, "none", rec)
+    assert (real / "r.md").read_text(encoding="utf-8") == "ok" and not rec
+    claude_worker._report(repo / ".agent" / "r2.md", "no", repo, "docker", rec)
+    assert not (real / "r2.md").exists() and rec["report_errors"]

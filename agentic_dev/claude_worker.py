@@ -110,7 +110,7 @@ def hook_main(stdin_text: str) -> int:
     return 0
 
 
-_SECRET_FILTER = re.compile(r"(^|[*/{,])\.(env(?!\.(example|sample|template|dist)\b)|cred)", re.I)
+_SECRET_FILTER = re.compile(r"(^|[*/{,])\.(env(?![\w-])(?!\.(example|sample|template|dist)\b)|cred)", re.I)
 
 
 def _config_dirs() -> list[str]:
@@ -253,6 +253,16 @@ def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int,
         return 124, "", f"TIMEOUT tras {timeout}s (arbol de procesos terminado)"
 
 
+def _report(path: Path, text: str, cwd: Path, isolation: str, rec: dict) -> None:
+    """Task-dir report: never through a symlink after an isolated run (the sandbox controlled the repo); a failed
+    write never loses the (paid) result."""
+    try:
+        safe_write(path, text, root=_root_of(path, cwd), refuse_links=isolation != "none")
+    except OSError as e:
+        rec.setdefault("report_errors", []).append(f"{path.name}: {e}")
+        print(f"aviso: no se escribió {path.name}: {e}", file=sys.stderr)
+
+
 def _root_of(path: Path, cwd: Path) -> Path | None:
     """The repo root that bounds the symlink check, when `path` lives inside it."""
     try:
@@ -302,17 +312,17 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     if task_dir:
         n = len(list(task_dir.glob("claude-*.md"))) + 1
-        safe_write(task_dir / f"claude-{n:02d}-{label}.md",
+        _report(task_dir / f"claude-{n:02d}-{label}.md",
                    f"# Worker Claude · {label}\n\n- modelo: `{mid}`\n- exit: {code} · {secs}s · turnos {rec['turns']} · "
                    f"costo {rec['cost_usd']}\n- sesión: `{rec['session_id']}`\n\n## Encargo\n\n{redact(prompt)}\n\n"
-                   f"## Resultado\n\n{result_text}\n", root=_root_of(task_dir, cwd))
+                f"## Resultado\n\n{result_text}\n", cwd, isolation, rec)
     rec["result"] = result_text
     if verdict:
         v = structured.get("verdict") if isinstance(structured, dict) else None
         rec["verdict"] = v if v in ("PASS", "FAIL") else None
         if task_dir and isinstance(structured, dict):
-            safe_write(task_dir / f"verdict-{label}.json", redact(json.dumps(structured, ensure_ascii=False, indent=2)),
-                       root=_root_of(task_dir, cwd))
+            _report(task_dir / f"verdict-{label}.json", redact(json.dumps(structured, ensure_ascii=False, indent=2)),
+                    cwd, isolation, rec)
         if rec["verdict"] is None:
             rec["is_error"] = True  # sin veredicto válido no hay PASS implícito
     if code != 0 and not parsed:

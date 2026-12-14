@@ -60,7 +60,7 @@ _READ_VERB = re.compile(rf"\b({_READ_VERBS})\b", re.I)
 _COPYISH_VERB = re.compile(rf"\b({_READ_VERBS}|cd|pushd|cp|mv|rsync|scp|Copy-Item|ln|install)\b", re.I)
 _ENV_TOKEN = re.compile(rf"(^|[\s\\/'\"<=@])({_ENV_RX})", re.I)
 # Claude's OAuth file, or a glob that can expand to it
-_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.c(red[\w-]*)?[*?\[][^\s'\"]*)", re.I)
+_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.cr(ed[\w-]*|e)?[*?\[][^\s'\"]*)", re.I)
 # a Claude config dir under a home (where .credentials.json lives), itself or a glob directly inside it; the
 # project's own .claude/ (commands, settings) and ~/.claude/commands/x.md are fine
 _HOME = r"(~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s'\"]+|/root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"]+)"
@@ -84,11 +84,10 @@ def _verb_then_token(seg: str, verb: re.Pattern, token: re.Pattern) -> bool:
 
 
 def _code_reads_secret(cmd: str) -> bool:
-    for i, m in enumerate(_INTERP.finditer(cmd)):
-        if i >= 64:
-            return False
-        line = cmd[m.end():].split("\n", 1)[0]
-        f = _INLINE_FLAG.search(line)
+    """Per line: the first interpreter, its first inline-code flag after it, a secret after that (linear, no cap)."""
+    for line in cmd.split("\n"):
+        m = _INTERP.search(line)
+        f = _INLINE_FLAG.search(line, m.end()) if m else None
         if f and _SECRET_IN_CODE.search(line, f.end()):
             return True
     return False

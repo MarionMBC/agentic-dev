@@ -282,9 +282,15 @@ error.
 - **Git**: `.git` es de solo lectura. El worker edita los archivos y puede usar `git log`/`diff`, pero no commitea:
   commitea el host después de revisar. Un `.git` escribible compartido con el host no se puede proteger de a partes
   (`commondir`, gitlinks a repos anidados, `alternates`, `info/exclude`… cada uno hace que el siguiente git del host
-  ejecute o esconda lo plantado). Al terminar, un repo git anidado que haya creado el worker se aparta
-  (`.git.quarantined-<id>`), los symlinks nuevos se reportan como `ALERTA sandbox` y agentic-dev nunca escribe sus
-  reportes a través de un symlink.
+  ejecute o esconda lo plantado). Al terminar, el host le pregunta a git qué ve en el árbol (`git status -uall`
+  con fsmonitor y hooks apagados), sin recorrer archivos por su cuenta. Así se ve lo mismo que tomaría un `git add -A`:
+  - **Repos git anidados nuevos**, a cualquier profundidad y en cualquier carpeta (también `.GIT` en un disco que no
+    distingue mayúsculas): su git dir se mueve a `~/.agentic-dev/quarantine/<id>/`.
+  - **Symlinks nuevos**: se reportan como `ALERTA sandbox`.
+  - **Si la revisión falla**: es una alerta, nunca un «todo bien».
+
+  Los reportes del worker (`claude-NN-*.md`, `verdict-*.json`, `security-ai.md`) nunca se escriben a través de un
+  symlink.
 - **Framework**: el contenedor monta una copia propia del framework, así que si el repo de trabajo es el propio
   agentic-dev, editar `/work/agentic_dev` no cambia el guard.
 - **Limpieza**: cada corrida anota su plazo (con tope), y una corrida caída la limpia la siguiente.

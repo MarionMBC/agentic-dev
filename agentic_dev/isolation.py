@@ -136,44 +136,57 @@ def _git_mounts(cwd: Path) -> list[str]:
     return ["-v", f"{git}:/work/.git:ro"] if git.is_dir() else []
 
 
-_SCAN_SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".dart_tool", "build", "dist", ".gradle"}
+def git_view(cwd: Path) -> dict[str, str] | None:
+    """What the host's git sees in the working tree: {path: status}. Asked to git itself (not a file walk), so it is
+    exactly what a later `git add -A` would take: an embedded repo shows as `dir/` whatever its .git is called
+    (.GIT on a case-insensitive disk), however deep, inside any folder. fsmonitor, hooks and the untracked cache are
+    off, and submodule configs are not read."""
+    if not (cwd / ".git").exists():
+        return None
+    git = which("git")
+    if not git:
+        raise IsolationError("git no está en el PATH: no se puede revisar lo que dejó el worker")
+    r = subprocess.run([git, "-C", str(cwd), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                        "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "-uall",
+                        "--ignore-submodules=all"], capture_output=True, timeout=600)
+    if r.returncode != 0:
+        raise IsolationError(f"git status falló: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    view = {}
+    for entry in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if len(entry) > 3:
+            view[entry[3:]] = entry[:2]
+    return view
 
 
-def tree_snapshot(cwd: Path, limit: int = 200_000) -> set[str]:
-    """Nested git dirs/files and symlinks in the working tree (what a sandbox could plant for the host to trip on)."""
-    found: set[str] = set()
-    n = 0
-    for dirpath, dirnames, filenames in os.walk(cwd, followlinks=False):
-        rel = os.path.relpath(dirpath, cwd)
-        for name in dirnames + filenames:
-            n += 1
-            full = os.path.join(dirpath, name)
-            if name == ".git" and rel != ".":
-                found.add(f"git:{os.path.join(rel, name)}")
-            elif os.path.islink(full):
-                found.add(f"link:{os.path.join(rel, name)}")
-        dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP and not os.path.islink(os.path.join(dirpath, d))]
-        if n > limit:
-            break
-    return found
-
-
-def quarantine_new(cwd: Path, before: set[str], run_id: str) -> list[str]:
-    """New nested .git (a host `git add` would register it as a submodule whose config then runs on the host) is
-    renamed out of git's reach; new symlinks are reported (agentic-dev never writes through them)."""
-    alerts = []
-    for item in sorted(tree_snapshot(cwd) - before):
-        kind, rel = item.split(":", 1)
-        if kind == "git":
-            src = cwd / rel
-            dst = src.with_name(f".git.quarantined-{run_id}")
-            try:
-                src.rename(dst)
-                alerts.append(f"repo git anidado creado por el worker: {rel} → apartado como {dst.name}")
-            except OSError as e:
-                alerts.append(f"repo git anidado creado por el worker: {rel} (no se pudo apartar: {e})")
-        else:
-            alerts.append(f"symlink creado por el worker: {rel} → {os.readlink(cwd / rel)}")
+def quarantine_new(cwd: Path, before: dict[str, str] | None, run_id: str) -> list[str]:
+    """After the run: a new embedded repo (an untracked `dir/` in git's own view) gets its git dir renamed, so a host
+    `git add -A` cannot register it as a gitlink whose config then runs on the host. New or retyped symlinks are
+    reported (agentic-dev's own reports never follow them). Anything that cannot be checked is an alert, never a pass."""
+    alerts: list[str] = []
+    try:
+        after = git_view(cwd)
+    except (IsolationError, OSError, subprocess.SubprocessError) as e:
+        return [f"no se pudo revisar el árbol tras la corrida: {e}"]
+    if after is None or before is None:
+        return alerts
+    for path, st in sorted(after.items()):
+        if before.get(path) == st:
+            continue
+        full = cwd / path.rstrip("/")
+        try:
+            if st == "??" and path.endswith("/"):
+                gits = [c for c in full.iterdir() if c.name.lower() == ".git"]
+                for g in gits:  # moved out of the repo: a later `git add -A` must not take it, not even as files
+                    dst = STATE_DIR / "quarantine" / run_id / path.rstrip("/") / g.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(g), str(dst))
+                    alerts.append(f"repo git anidado creado por el worker: {path} → su {g.name} se movió a {dst}")
+                if not gits:
+                    alerts.append(f"git ve un repo anidado en {path} y no se encontró su .git: revisarlo a mano")
+            elif full.is_symlink():
+                alerts.append(f"symlink creado por el worker: {path} → {os.readlink(full)}")
+        except OSError as e:
+            alerts.append(f"no se pudo revisar {path}: {e}")
     return alerts
 
 
@@ -261,7 +274,7 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     settings.write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
     fw = _framework_copy(cfg.with_name(f"{run_id}-fw"))
     (fw / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
-    before = tree_snapshot(cwd)
+    before = git_view(cwd)
     name = f"agentic-worker-{run_id}"
     uid, gid = (os.getuid(), os.getgid()) if os.name != "nt" else (1000, 1000)
     argv = [docker, "run", "--rm", "-i", "--name", name, "--init",

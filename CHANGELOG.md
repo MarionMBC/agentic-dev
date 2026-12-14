@@ -17,8 +17,9 @@
 - El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
   vence antes del `--timeout` se rechaza con instrucciones.
 - Endurecimiento: `--read-only` con tmpfs y **todo `.git` en solo lectura**: el worker no commitea, commitea el host.
-  Al terminar, los repos anidados creados por el worker se apartan y los symlinks nuevos se reportan. El host escribe
-  sus reportes sin seguir symlinks (`util.safe_write`). El framework se monta como copia propia y su settings de hooks
+  Al terminar, el host le pregunta a git qué ve en el árbol. El git dir de los repos anidados nuevos se mueve a
+  `~/.agentic-dev/quarantine/` y los symlinks nuevos se reportan. Los reportes del worker no se escriben a través de
+  symlinks (`util.safe_write`). El framework se monta como copia propia y su settings de hooks
   va en solo lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete.
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).

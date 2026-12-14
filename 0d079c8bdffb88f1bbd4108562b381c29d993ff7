@@ -1,0 +1,3 @@
+Ledger TASK-008: rama agentic/TASK-008-2026-12-14-v2-5-limpieza-de-ambientes-temporales-re @ 8dc3e97 · main antes del merge: b6f6b16
+revertir: git revert -m 1 0d079c8 · re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/QmhjSZjiyJCkbownd8uyTy

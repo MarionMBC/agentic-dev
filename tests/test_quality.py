@@ -98,8 +98,8 @@ def test_changed_sources_includes_committed_since_base(repo):
 def test_expand_placeholders_quotes_paths():
     files = ["src/a b.ts", "src/c.py", "-weird.ts"]
     out = quality.expand_placeholders("x {files} | y --mutate {files_csv} | z {modules}", files)
-    q = (lambda s: f'"{s}"') if os.name == "nt" else (lambda s: f"'{s}'")
-    assert q("src/a b.ts") in out and q("./-weird.ts") in out  # always quoted; leading '-' never reads as a flag
+    q = (lambda s: f'"{s}"') if os.name == "nt" else shlex.quote  # shlex leaves already-safe words bare
+    assert q("src/a b.ts") in out and q("./-weird.ts") in out  # leading '-' never reads as a flag
     assert "--mutate " + q("src/a b.ts,src/c.py,-weird.ts") in out
     assert out.endswith(q("c.*"))  # src. prefix dropped: mutmut names modules from the package root
 
@@ -370,8 +370,8 @@ def test_lighthouse_timeout_kills_the_process_tree(tmp_path, monkeypatch):
     assert "timeout" in r["error"] and time.time() - t < 30  # grandchild holding the pipes must not block us
 
 
+@pytest.mark.skipif(os.name != "nt", reason="npx.cmd shim + cmd.exe only exist on Windows")
 def test_npx_shim_fallback_only_without_cmd_metacharacters(monkeypatch, tmp_path):
-    monkeypatch.setattr(quality.os, "name", "nt")
     shim = tmp_path / "volta" / "npx.cmd"  # Volta/scoop: no node_modules/npm next to the shim
     shim.parent.mkdir()
     shim.write_text("", encoding="utf-8")
@@ -382,6 +382,14 @@ def test_npx_shim_fallback_only_without_cmd_metacharacters(monkeypatch, tmp_path
     cli.parent.mkdir(parents=True)
     cli.write_text("", encoding="utf-8")
     assert quality._npx("http://x/?a=1&b=2") == [str(tmp_path / "node.exe"), str(cli)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX branch")
+def test_npx_on_posix_is_the_binary_on_path(monkeypatch):
+    monkeypatch.setattr(quality, "which", lambda n: "/usr/bin/npx" if n == "npx" else None)
+    assert quality._npx("http://x/?a=1&b=2") == ["/usr/bin/npx"]  # no shell involved: & is just a byte
+    monkeypatch.setattr(quality, "which", lambda n: None)
+    assert quality._npx() == []
 
 
 def test_lighthouse_launch_failure_is_an_error_not_a_crash(tmp_path, monkeypatch):

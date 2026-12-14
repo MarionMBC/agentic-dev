@@ -26,14 +26,17 @@ def load_config(root: Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 
-def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | None]:
-    """Fill {files}/{files_csv}/{modules}/{changed} with the changed files. (None, reason) when there is nothing to
-    run (skipped); ("", reason) when changed files cannot be passed safely (failed: they would go unverified)."""
+def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | None, str | None]:
+    """Fill {files}/{files_csv}/{modules}/{changed} with the changed files → (cmd, fail_reason, note).
+    cmd None: nothing to run (skipped, reason in note). fail_reason: the gate cannot verify everything it should."""
     if not any(ph in cmd for ph in quality.PLACEHOLDERS):
-        return cmd, None
+        return cmd, None, None
+    bad_template = quality.template_problem(cmd)
+    if bad_template:
+        return None, bad_template, None
     ref, problem = quality.resolve_base(root, base)
     if problem:
-        return None, problem
+        return None, None, problem
     if "{changed}" in cmd:
         paths = quality.changed_files(root, ref)
     else:
@@ -41,14 +44,17 @@ def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | N
         if "{modules}" in cmd:
             paths = [f for f in paths if f.endswith(".py")]
     safe, unsafe = quality.split_safe(paths)
-    if unsafe:  # never verified ⇒ never passed
-        return "", ("archivos con metacaracteres de shell en el nombre (& | ^ % ! < > \" ` ;), no se pueden pasar "
-                    f"al comando sin riesgo: {', '.join(unsafe)} — renombrarlos")
+    # {changed} also lists docs/assets the rules never read: those are only noted; code files must be verified
+    code_unsafe = [f for f in unsafe if "{changed}" not in cmd or Path(f).suffix.lower() in quality.SOURCE_EXT]
+    if code_unsafe:  # never verified ⇒ never passed
+        return None, ("archivos con metacaracteres de shell en el nombre (& | ^ % ! < > \" ` ;), no se pueden pasar "
+                      f"al comando sin riesgo: {', '.join(code_unsafe)} — renombrarlos"), None
+    note = f"omitidos (no son código, nombre con metacaracteres): {', '.join(unsafe)}" if unsafe else None
     if not safe:
-        return None, f"sin archivos cambiados respecto de {ref or 'HEAD'}"
+        return None, None, f"sin archivos cambiados respecto de {ref or 'HEAD'}" + (f" · {note}" if note else "")
     if "{changed}" in cmd:
-        return quality.expand_placeholders(cmd, [], safe), None
-    return quality.expand_placeholders(cmd, safe), None
+        return quality.expand_placeholders(cmd, [], safe), None, note
+    return quality.expand_placeholders(cmd, safe), None, note
 
 
 def _mutation_verdict(root: Path, r: dict, cfg: dict, started: float) -> None:
@@ -75,16 +81,18 @@ def run_gates(root: Path, only: list[str] | None = None, timeout: int = 1200, ba
         if not cmd:
             results["gates"][gate] = {"status": "skipped", "reason": "sin comando configurado"}
             continue
-        cmd, why = _expand(root, cmd, base)
-        if cmd is None:
-            results["gates"][gate] = {"status": "skipped", "reason": why}
+        cmd, fail, note = _expand(root, cmd, base)
+        if fail:  # cannot verify what it should ⇒ failed, never passed
+            results["gates"][gate] = {"status": "failed", "ok": False, "reason": fail, "cmd": "", "output_tail": ""}
             continue
-        if why:  # files that cannot be passed safely: not verified ⇒ failed
-            results["gates"][gate] = {"status": "failed", "ok": False, "reason": why, "cmd": "", "output_tail": ""}
+        if cmd is None:
+            results["gates"][gate] = {"status": "skipped", "reason": note}
             continue
         started = time.time()
         r = run(cmd, root, timeout=timeout)
         r["status"] = "passed" if r["ok"] else "failed"
+        if note:
+            r["note"] = note
         if gate == "mutation":
             _mutation_verdict(root, r, cfg, started)
         results["gates"][gate] = r
@@ -105,6 +113,8 @@ def gates_markdown(res: dict) -> str:
                           + (f" · reporte `{m['report']}`" if m.get("report") else "")]
         if g.get("reason") and g["status"] == "failed":
             lines += ["", f"**{name}**: {g['reason']}"]
+        if g.get("note"):
+            lines += ["", f"**{name}** — {g['note']}"]
     for name, g in res["gates"].items():
         if g["status"] == "failed":
             lines += ["", f"## {name} — salida (últimas líneas, redactada)", "", "```", g["output_tail"], "```"]

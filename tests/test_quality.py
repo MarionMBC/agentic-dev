@@ -388,3 +388,24 @@ def test_lighthouse_launch_failure_is_an_error_not_a_crash(tmp_path, monkeypatch
     monkeypatch.setattr(quality, "_npx", lambda arg="": [str(tmp_path / "missing-npx")])
     r = quality.lighthouse_run("http://x/", tmp_path / "lh.json", False, None)
     assert "no se pudo lanzar" in r["error"]
+
+
+def test_non_code_files_with_unsafe_names_are_only_noted_for_changed(repo):
+    try:
+        (repo / "docs").mkdir()
+        (repo / "docs" / "Q&A.md").write_text("", encoding="utf-8")
+    except OSError:
+        pytest.skip("filesystem rejects the name")
+    (repo / "src" / "ok.py").write_text("", encoding="utf-8")
+    _gates_cfg(repo, {"structural": "echo {changed}", "mutation": "echo {files}"})
+    gs = gates.run_gates(repo, only=["structural", "mutation"], base="main")["gates"]
+    assert gs["structural"]["status"] == "passed" and "docs/Q&A.md" in gs["structural"]["note"]
+    assert "Q&A" not in gs["structural"]["cmd"]
+
+
+@pytest.mark.parametrize("tpl", ['tool "{files}"', "tool '{changed}'", 'tool --x="a {files_csv}"'])
+def test_placeholder_inside_template_quotes_fails(repo, tpl):
+    (repo / "src" / "a.py").write_text("", encoding="utf-8")
+    _gates_cfg(repo, {"structural": tpl})
+    g = gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]
+    assert g["status"] == "failed" and "entre comillas" in g["reason"]

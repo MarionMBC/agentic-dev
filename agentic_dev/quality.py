@@ -11,7 +11,6 @@ import shlex
 import subprocess
 import uuid
 from pathlib import Path
-from shutil import which
 
 from .util import kill_tree, redact, which
 
@@ -206,6 +205,14 @@ _GENERATED = (".agent/", "mutants/", ".stryker-tmp/", "reports/mutation/")
 # the gate FAILS listing those files (unverified never counts as passed).
 _SAFE_PATH = re.compile(r"^[\w./+@=,~()\[\]{}$#' -]+$")
 _PLACEHOLDER_RX = re.compile(r"\{(files_csv|files|modules|changed)\}")
+# a placeholder inside template quotes would put our quoted paths inside the user's quotes ("'$(x)'" runs on POSIX)
+_QUOTED_PLACEHOLDER_RX = re.compile(r"\"[^\"]*\{(?:files_csv|files|modules|changed)\}[^\"]*\"|'[^']*\{(?:files_csv|files|modules|changed)\}[^']*'")
+
+
+def template_problem(cmd: str) -> str | None:
+    if _QUOTED_PLACEHOLDER_RX.search(cmd):
+        return "placeholder entre comillas en el comando configurado: agentic-dev ya entrecomilla cada ruta; quitar las comillas"
+    return None
 
 
 def _git_paths(root: Path, *args: str) -> list[str] | None:
@@ -364,7 +371,10 @@ def lighthouse_run(url: str, out_json: Path, desktop: bool, chrome: str | None, 
     except subprocess.TimeoutExpired:
         kill_tree(proc)  # node + Chrome are grandchildren: kill the whole tree or the pipes never close
         if os.name != "nt":  # chrome-launcher starts Chrome detached (own session): killpg misses it
-            subprocess.run(["pkill", "-f", marker], capture_output=True)
+            try:
+                subprocess.run(["pkill", "-f", marker], capture_output=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # no procps: the timeout is still reported
         try:
             proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:

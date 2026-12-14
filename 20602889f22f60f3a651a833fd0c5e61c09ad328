@@ -1,0 +1,5 @@
+Ledger TASK-004 (agentic-dev 2.1.0)
+merge: 2060288 · rama: agentic/TASK-004-2026-12-13-v2-1-calidad-ast-grep-mutation-testing-l @ c9f1be4 · main antes: b00f5d7 · tag: v2.1.0
+revertir: git revert -m 1 2060288
+re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/LMVSDVTCc3aULiyecd75U7

@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.3.0 — 2026-12-13
+
+### Plugin de Claude Code (TASK-006)
+- `claude/` se empaqueta como plugin (`.claude-plugin/plugin.json`, `hooks/hooks.json`), con marketplace en la raíz:
+  `/plugin install agentic-dev --marketplace MarionMBC/agentic-dev`. `claude plugin validate` pasa, y un test lo
+  comprueba cuando está el CLI de Claude.
+- Evals con `claude plugin eval` (`claude/evals/`): orden de fases del pipeline y delegación al
+  `agentic-dev:agentic-reviewer`. Con haiku, una corrida por caso y ablación: con plugin 2/2, sin plugin 0/2, $0.15.
+- Comandos, agentes y el hook de autonomía ya no tienen rutas de una máquina: usan `agentic-dev where [--skill rol]`,
+  `AGENTIC_DEV_ROOT` y `AGENTIC_DEV_V1_ROOT`. Un test impide que vuelvan a aparecer.
+- `cc-hook autonomy`: corre el hook de autonomía con el intérprete del CLI. En el plugin, un fallo (CLI viejo o
+  ausente) nunca bloquea el prompt: antes, un error de argparse salía con código 2 y Claude Code descartaba el prompt.
+- `install-claude` detecta el plugin habilitado y no duplica comandos ni hooks.
+- `install-claude --mcp playwright,context7,firebase`: agrega MCP con versión fijada en cada perfil, sin reemplazar
+  los existentes.
+- Los shims de V1 pasan de `claude/bin/` a `bin/` (claude.ai rechaza plugins con `bin/`) y son portables
+  (`AGENTIC_DEV_V1_ROOT`, `%USERPROFILE%`).
+- `/agentic-dev-v1`: la descripción tenía YAML inválido (una lista implícita) y Claude Code descartaba la metadata en
+  silencio. Ya está corregida.
+
 ## 2.2.0 — 2026-12-13
 
 ### Costos (TASK-005)

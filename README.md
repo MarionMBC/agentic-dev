@@ -97,6 +97,35 @@ agentic-dev install-claude                 # Claude Code: /agentic-dev, /agentic
 agentic-dev doctor
 ```
 
+### Claude Code como plugin (alternativa a `install-claude`)
+
+El mismo `/agentic-dev`, los subagentes y los hooks vienen empaquetados como plugin en `claude/` (marketplace en
+`.claude-plugin/marketplace.json`). El plugin necesita igual el CLI `agentic-dev` en el PATH (paso `uv tool install`):
+
+```
+/plugin install agentic-dev --marketplace MarionMBC/agentic-dev
+```
+
+Dentro del plugin, los subagentes se llaman `agentic-dev:agentic-reviewer` y `agentic-dev:agentic-security-reviewer`.
+Con el plugin habilitado, `install-claude` ya no copia comandos ni hooks a ese perfil, porque si no se dispararían
+dos veces; solo instala los shims y el resto. Si el CLI es más viejo que el plugin, el hook de autonomía termina en 0
+y nunca bloquea el prompt. El guard y el Stop sí siguen bloqueando lo que corresponde.
+
+Evals del plugin, con `claude plugin eval` (ver `claude plugin eval --help`): `claude/evals/` (fases del pipeline y
+delegación al reviewer). Cada corrida usa tus credenciales; en haiku, con una corrida por caso y con y sin plugin, cuesta ~$0.15:
+
+```bash
+claude plugin eval ./claude --runs 1 --model haiku --max-cost-usd 2 --trust-plugin
+```
+
+### Servidores MCP opcionales
+
+`agentic-dev install-claude --mcp playwright,context7,firebase` los agrega con `claude mcp add --scope user` en cada
+perfil (`~/.claude*`), con versiones fijadas con al menos 7 días de antigüedad: `@playwright/mcp@0.0.86`,
+`@upstash/context7-mcp@4.9.6` y `firebase-tools@15.38.1 mcp`. Firebase usa la cuenta de `firebase login`. Nunca reemplaza un servidor que
+ya exista con ese nombre, y `--check` solo reporta los que faltan. Cada MCP suma herramientas al contexto de todas las
+sesiones: conviene agregar solo los que se usan.
+
 Scanners, instalados en local (si faltan, el runner cae a la imagen Docker equivalente; si tampoco hay Docker, el scanner queda como `not_run`, que **nunca** cuenta como limpio):
 
 ```bash
@@ -151,6 +180,8 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev visual --task T --label before\|after --start [--paths /a,/b] [--a11y report\|strict] [--lighthouse report\|strict]` | Screenshots, consola, red, axe-core WCAG 2.1 AA y scores Lighthouse |
 | `agentic-dev artifact build T` | Genera `report.md` (con la sección «Costo» de la tarea; `"costs": {"auto": false}` la apaga) |
 | `agentic-dev costs [--days 7] [--task T] [--json]` | Costo de Claude Code por día, modelo y sesión (ccusage 20.1.2, offline, todos los perfiles `~/.claude*`) y de los workers; con `--task`, lo atribuido a la tarea (`costs.md`) |
+| `agentic-dev where [--skill <rol>]` | Ruta del framework o de la SKILL.md de un rol (comandos y agentes del plugin la usan en vez de rutas fijas) |
+| `agentic-dev install-claude --mcp playwright,context7,firebase` | Agrega servidores MCP con versión fijada en todos los perfiles; nunca reemplaza uno existente |
 | `agentic-dev install-claude --otel http://localhost:4318\|off` | Activa (u apaga) el export OpenTelemetry nativo de Claude Code (métricas `claude_code.cost.usage`/`token.usage`) en los perfiles; nunca pisa una telemetría configurada a mano; `http://` solo hacia un collector local (remoto: `https://`) |
 | `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |
 | `agentic-dev run "pedido" [--oneshot]` | Lanza Hermes con el orquestador precargado |

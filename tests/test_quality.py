@@ -1,6 +1,7 @@
 """V2.1 quality: ast-grep rules init, mutation gate on changed files, mutation score parsing, Lighthouse wiring,
 discovery of structural/mutation/Flutter e2e commands."""
 import json
+import shlex
 import os
 import subprocess
 import sys
@@ -256,22 +257,45 @@ def test_visual_markdown_without_lighthouse_keeps_columns():
 
 
 # ------------------------------------------------------------------ review round 1 regressions (no mocks)
-def test_shell_metacharacter_file_names_are_never_spliced(repo, tmp_path_factory):
+def test_shell_metacharacter_file_names_fail_the_gate_and_are_never_run(repo, tmp_path_factory):
     marker = tmp_path_factory.mktemp("m") / "pwned"
-    evil = ["x&whoami&.py", "x&echo PWN>marker&.py", "y%USERNAME%.py", "z|w.py", "q;echo $(id).py"]
+    evil = ["x&whoami&.py", "x&echo PWN>marker&.py", "y%USERNAME%.py", "z|w.py", "q;echo `id`.py"]
+    made = []
     for name in evil:
         try:
             (repo / "src" / name).write_text("", encoding="utf-8")
+            made.append(name)
         except OSError:
             pass  # name not allowed by this filesystem
+    assert made
     (repo / "src" / "ok.py").write_text("", encoding="utf-8")
     script = repo.parent / f"echo_{repo.name}.py"
     script.write_text("import sys, json; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
     _gates_cfg(repo, {"structural": f'"{sys.executable}" "{script}" {{changed}}'})
+    res = gates.run_gates(repo, only=["structural"], base="main")
+    g = res["gates"]["structural"]
+    assert g["status"] == "failed" and not res["passed"]  # unverified files never count as passed
+    assert "renombrarlos" in g["reason"] and all(f"src/{n}" in g["reason"] for n in made)
+    assert not marker.exists() and not (repo / "src" / "marker").exists()
+
+
+def test_framework_route_names_with_dollar_and_hash_are_passed_literally(repo):
+    names = ["app/routes/posts.$postId.tsx", "src/routes/$id.tsx", "docs/C#/x.cs", "src/it's.py", "src/{changed}.py"]
+    for n in names:
+        (repo / n).parent.mkdir(parents=True, exist_ok=True)
+        (repo / n).write_text("", encoding="utf-8")
+    script = repo.parent / f"echo2_{repo.name}.py"
+    script.write_text("import sys, json; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    _gates_cfg(repo, {"structural": f'"{sys.executable}" "{script}" {{changed}}'})
     g = gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]
     assert g["status"] == "passed"
-    assert json.loads(g["output_tail"].splitlines()[-1]) == ["src/ok.py"]
-    assert "omitidos por nombre" in g["note"] and not marker.exists() and not (repo / "src" / "marker").exists()
+    assert sorted(json.loads(g["output_tail"].splitlines()[-1])) == sorted(names)  # $ # ' {} reach the tool intact
+
+
+def test_placeholders_expand_in_a_single_pass():
+    out = quality.expand_placeholders("x {files} {changed}", ["src/{changed}.py", "b.py"], ["c.py"])
+    q = (lambda s: f'"{s}"') if os.name == "nt" else shlex.quote
+    assert out == f"x {q('src/{changed}.py')} {q('b.py')} {q('c.py')}"
 
 
 def test_non_ascii_paths_are_kept(repo):
@@ -317,14 +341,14 @@ def _fake_npx(tmp_path, body: str) -> list[str]:
 def test_lighthouse_never_scores_a_stale_report(tmp_path, monkeypatch):
     out = tmp_path / "lh.json"
     out.write_text(json.dumps({"categories": {c: {"score": 1} for c in quality.LIGHTHOUSE_CATEGORIES}}), encoding="utf-8")
-    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, "print('Error: Chrome not found', file=sys.stderr); sys.exit(1)\n"))
+    monkeypatch.setattr(quality, "_npx", lambda arg="": _fake_npx(tmp_path, "print('Error: Chrome not found', file=sys.stderr); sys.exit(1)\n"))
     r = quality.lighthouse_run("http://x/?a=1&b=2", out, False, None)
     assert "scores" not in r and "Chrome not found" in r["error"] and not out.exists()
 
 
 def test_lighthouse_nonzero_exit_with_report_is_an_error(tmp_path, monkeypatch):
     body = "json.dump({'categories': {}}, open(out, 'w')); sys.exit(2)\n"
-    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    monkeypatch.setattr(quality, "_npx", lambda arg="": _fake_npx(tmp_path, body))
     assert "scores" not in quality.lighthouse_run("http://x/", tmp_path / "lh.json", True, None)
 
 
@@ -332,7 +356,7 @@ def test_lighthouse_url_with_ampersand_reaches_the_tool_intact(tmp_path, monkeyp
     body = ("url = sys.argv[3]\n"
             "json.dump({'categories': {c: {'score': 0.5} for c in ['performance','accessibility','best-practices','seo']},"
             " 'finalUrl': url}, open(out, 'w'))\n")
-    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    monkeypatch.setattr(quality, "_npx", lambda arg="": _fake_npx(tmp_path, body))
     out = tmp_path / "lh.json"
     r = quality.lighthouse_run("http://x/buscar?a=1&b=2", out, False, None)
     assert r["scores"]["seo"] == 0.5 and json.loads(out.read_text(encoding="utf-8"))["finalUrl"] == "http://x/buscar?a=1&b=2"
@@ -340,7 +364,27 @@ def test_lighthouse_url_with_ampersand_reaches_the_tool_intact(tmp_path, monkeyp
 
 def test_lighthouse_timeout_kills_the_process_tree(tmp_path, monkeypatch):
     body = "import subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)\n"
-    monkeypatch.setattr(quality, "_npx", lambda: _fake_npx(tmp_path, body))
+    monkeypatch.setattr(quality, "_npx", lambda arg="": _fake_npx(tmp_path, body))
     t = time.time()
     r = quality.lighthouse_run("http://x/", tmp_path / "lh.json", False, None, timeout=3)
     assert "timeout" in r["error"] and time.time() - t < 30  # grandchild holding the pipes must not block us
+
+
+def test_npx_shim_fallback_only_without_cmd_metacharacters(monkeypatch, tmp_path):
+    monkeypatch.setattr(quality.os, "name", "nt")
+    shim = tmp_path / "volta" / "npx.cmd"  # Volta/scoop: no node_modules/npm next to the shim
+    shim.parent.mkdir()
+    shim.write_text("", encoding="utf-8")
+    monkeypatch.setattr(quality, "which", lambda n: str(shim) if n == "npx" else str(tmp_path / "node.exe"))
+    assert quality._npx("http://x/a") == [str(shim)]
+    assert quality._npx("http://x/?a=1&b=2") == []  # cmd.exe would split it: refuse
+    cli = shim.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("", encoding="utf-8")
+    assert quality._npx("http://x/?a=1&b=2") == [str(tmp_path / "node.exe"), str(cli)]
+
+
+def test_lighthouse_launch_failure_is_an_error_not_a_crash(tmp_path, monkeypatch):
+    monkeypatch.setattr(quality, "_npx", lambda arg="": [str(tmp_path / "missing-npx")])
+    r = quality.lighthouse_run("http://x/", tmp_path / "lh.json", False, None)
+    assert "no se pudo lanzar" in r["error"]

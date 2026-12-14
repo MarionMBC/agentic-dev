@@ -28,7 +28,7 @@ def load_config(root: Path) -> dict:
 
 def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | None]:
     """Fill {files}/{files_csv}/{modules}/{changed} with the changed files. (None, reason) when there is nothing to
-    run. Paths with shell metacharacters are never spliced into the command: they are listed in the reason."""
+    run (skipped); ("", reason) when changed files cannot be passed safely (failed: they would go unverified)."""
     if not any(ph in cmd for ph in quality.PLACEHOLDERS):
         return cmd, None
     ref, problem = quality.resolve_base(root, base)
@@ -41,12 +41,14 @@ def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | N
         if "{modules}" in cmd:
             paths = [f for f in paths if f.endswith(".py")]
     safe, unsafe = quality.split_safe(paths)
-    note = f" · omitidos por nombre con metacaracteres de shell (revisar a mano): {', '.join(unsafe)}" if unsafe else ""
+    if unsafe:  # never verified ⇒ never passed
+        return "", ("archivos con metacaracteres de shell en el nombre (& | ^ % ! < > \" ` ;), no se pueden pasar "
+                    f"al comando sin riesgo: {', '.join(unsafe)} — renombrarlos")
     if not safe:
-        return None, f"sin archivos cambiados respecto de {ref or 'HEAD'}{note}"
+        return None, f"sin archivos cambiados respecto de {ref or 'HEAD'}"
     if "{changed}" in cmd:
-        return quality.expand_placeholders(cmd, [], safe), note.lstrip(" ·") or None
-    return quality.expand_placeholders(cmd, safe), note.lstrip(" ·") or None
+        return quality.expand_placeholders(cmd, [], safe), None
+    return quality.expand_placeholders(cmd, safe), None
 
 
 def _mutation_verdict(root: Path, r: dict, cfg: dict, started: float) -> None:
@@ -77,11 +79,12 @@ def run_gates(root: Path, only: list[str] | None = None, timeout: int = 1200, ba
         if cmd is None:
             results["gates"][gate] = {"status": "skipped", "reason": why}
             continue
+        if why:  # files that cannot be passed safely: not verified ⇒ failed
+            results["gates"][gate] = {"status": "failed", "ok": False, "reason": why, "cmd": "", "output_tail": ""}
+            continue
         started = time.time()
         r = run(cmd, root, timeout=timeout)
         r["status"] = "passed" if r["ok"] else "failed"
-        if why:
-            r["note"] = why
         if gate == "mutation":
             _mutation_verdict(root, r, cfg, started)
         results["gates"][gate] = r
@@ -102,8 +105,6 @@ def gates_markdown(res: dict) -> str:
                           + (f" · reporte `{m['report']}`" if m.get("report") else "")]
         if g.get("reason") and g["status"] == "failed":
             lines += ["", f"**{name}**: {g['reason']}"]
-        if g.get("note"):
-            lines += ["", f"**{name}** — {g['note']}"]
     for name, g in res["gates"].items():
         if g["status"] == "failed":
             lines += ["", f"## {name} — salida (últimas líneas, redactada)", "", "```", g["output_tail"], "```"]

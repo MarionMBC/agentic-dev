@@ -688,6 +688,42 @@ def test_report_images_are_only_the_tasks_own_screenshots(tmp_path):
     assert "https://t.example" not in page.split("imagen omitida")[0] and "[imagen omitida: ../secret.json]" in page
 
 
+def test_report_link_inside_image_alt_cannot_inject_attributes(tmp_path):
+    from agentic_dev import htmlreport
+    task = tmp_path / "TASK-1"
+    (task / "screenshots").mkdir(parents=True)
+    (task / "screenshots" / "a.png").write_bytes(b"\x89PNG")
+    (task / "report.md").write_text("![[a](screenshots/a.png)](https://x/src/onerror=onerror=alert;throw/1///)\n\n"
+                                    "![ok](screenshots/a.png)\n\n![unc](\\\\server\\share\\a.png)\n", encoding="utf-8")
+    page = htmlreport.build_html(task, "t")[0].read_text(encoding="utf-8")
+    from html.parser import HTMLParser
+
+    class Tags(HTMLParser):
+        attrs: list = []
+
+        def handle_starttag(self, tag, attrs):
+            self.attrs.append((tag, {k for k, _ in attrs}))
+    p = Tags()
+    p.attrs = []
+    p.feed(page)
+    imgs = [a for tag, a in p.attrs if tag == "img"]
+    assert len(imgs) == 2 and all(a <= {"alt", "src", "loading"} for a in imgs)  # no onerror, no stray attributes
+    assert all(a <= {"href"} for tag, a in p.attrs if tag == "a")
+    assert "[imagen omitida: \\\\server" in page
+
+
+@pytest.mark.parametrize("cfg, bad", [
+    ('[remote "o"]\n\turl = https://github.com/a/b.git\n', False),
+    ('# extraheader = x\n[remote "o"]\n\turl = https://github.com/a/b.git\n', False),
+    ('[http]\n\textraheader = AUTHORIZATION: basic x\n', True),
+    ('[remote "o"]\n\turl = https://u:p@host/r.git\n', True),
+    ('[remote "o"]\n\turl = https://ghp_abc123@github.com/a/b.git\n', True),
+])
+def test_git_config_credentials_detection(tmp_path, cfg, bad):
+    (tmp_path / "config").write_text(cfg, encoding="utf-8")
+    assert isolation._git_config_has_credentials(tmp_path) is bad
+
+
 @pytest.mark.parametrize("name", [".git", ".GIT", ".git.", ".git ", "git~1", "a:b"])
 def test_git_like_names_are_bad_components(name):
     assert isolation._bad_component(name)

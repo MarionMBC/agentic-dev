@@ -36,7 +36,11 @@
 - Reporte HTML: los links escapan comillas, así que un texto del worker no puede inyectar atributos (`onmouseover`).
 - Reporte HTML: solo embebe imágenes de `screenshots/` de la propia tarea; otra ruta (`../../.claude/.credentials.json`)
   o una URL externa se muestran como texto.
-- Una corrida aislada se rechaza si `.git/config` tiene credenciales.
+- Una corrida aislada se rechaza si `.git/config` (o la config de un submódulo) tiene credenciales: `extraheader`,
+  `usuario:clave@` o un token como usuario (`ghp_…@`).
+- Reporte HTML: las imágenes se arman después de los links y las negritas, así que un link dentro del texto
+  alternativo ya no puede inyectar atributos (`onerror`). Los encabezados de cada sección bajan un nivel, para que una
+  nota no se haga pasar por una sección del reporte.
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.

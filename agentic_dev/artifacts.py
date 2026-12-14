@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -102,6 +103,8 @@ def build(root: Path, task_id: str) -> Path:
         for p in sorted(d.glob(fname)):
             body = redact(p.read_text(encoding="utf-8", errors="replace"))
             body = "\n".join(line for line in body.splitlines() if not line.startswith("# "))
+            # one level down: a section body (worker-written notes included) cannot pose as a top-level section
+            body = re.sub(r"^(#{1,5}) ", r"#\1 ", body, flags=re.M)
             label = f"{title}: {p.stem.split('-', 1)[1]}" if "*" in fname else title
             out += [f"## {label}", "", body.strip(), ""]
     out += ["## Archivos modificados", "", "```", redact(changed) or "(sin cambios en working tree)", "```", ""]

@@ -145,7 +145,8 @@ _PROTECTED_FILES = {".mcp.json", ".envrc", ".gitmodules", ".pre-commit-config.ya
                     ".gitignore", ".gitattributes", "mise.toml", ".mise.toml"}
 _AGENT_TRUSTED = re.compile(r"^(state|gates|security|formal-check)\.json$|^verdict-.*\.json$|^workers\.jsonl$|"
                             r"^report\.md$", re.I)
-_AGENT_BACK_EXT = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp")
+_AGENT_BACK_EXT = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".lean")
+_AGENT_BACK_NAMES = {"lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"}  # a formal/ project
 
 
 def _bad_component(c: str) -> bool:
@@ -179,7 +180,8 @@ def _protected(rel: str, task: str | None = None) -> bool:
         return True
     if low[0] == ".agent":
         own = len(low) >= 4 and low[1] == "artifacts" and task is not None and parts[2] == task and low[3] != "publish"
-        return not own or not low[-1].endswith(_AGENT_BACK_EXT) or _AGENT_TRUSTED.match(parts[-1]) is not None
+        back = low[-1].endswith(_AGENT_BACK_EXT) or low[-1] in _AGENT_BACK_NAMES
+        return not own or not back or _AGENT_TRUSTED.match(parts[-1]) is not None
     return False
 
 
@@ -201,8 +203,11 @@ def _host_files(cwd: Path, task: str | None = None) -> list[str]:
                            timeout=600)
         if r.returncode != 0:
             raise IsolationError(f"git ls-files falló: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
-        listed = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0")
-                  if x and x.split("/")[0].lower() != ".agent"]  # .agent: only what is chosen below, ignored or not
+        every = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x]
+        listed = [x for x in every if x.split("/")[0].lower() != ".agent"]  # .agent: only what is chosen below
+        if len(listed) != len(every):
+            print("aviso: el repo versiona archivos de .agent/; el sandbox solo lleva el contexto y la tarea en curso "
+                  "(los demás figuran borrados dentro del contenedor)", file=sys.stderr)
         agent = cwd / ".agent"
         if agent.is_dir() and not is_link_like(agent):  # ignored by git: only the context and this task's own dir
             listed += [f".agent/{x.name}" for x in agent.iterdir()
@@ -216,7 +221,8 @@ def _host_files(cwd: Path, task: str | None = None) -> list[str]:
     for rel in dict.fromkeys(x.rstrip("/") for x in listed):  # an untracked nested repo is listed as `dir/`
         full = cwd / rel
         if full.is_dir() and not is_link_like(full):  # a submodule (its own tracked + untracked files), .agent, or "."
-            sub = _submodule_files(git, full) if rel not in (".", ".agent") and (full / ".git").exists() else None
+            sub = _submodule_files(git, full) if not rel.startswith((".", ".agent")) and (full / ".git").exists() \
+                else None
             if sub is not None:
                 out += [f"{rel}/{x}" for x in sub]
                 continue
@@ -229,12 +235,23 @@ def _host_files(cwd: Path, task: str | None = None) -> list[str]:
     return out
 
 
-def _submodule_files(git: str | None, sub: Path) -> list[str] | None:
-    if not git:
+def _submodule_files(git: str | None, sub: Path, depth: int = 0) -> list[str] | None:
+    """A submodule's own files, nested submodules included (their entries are gitlinks, not files)."""
+    if not git or depth > 8:
         return None
     r = subprocess.run([git, "-C", str(sub), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
                         "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, timeout=600)
-    return [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x] if r.returncode == 0 else None
+    if r.returncode != 0:
+        return None
+    out = []
+    for x in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        x = x.rstrip("/")
+        full = sub / x
+        if x and full.is_dir() and not is_link_like(full) and (full / ".git").exists():
+            out += [f"{x}/{y}" for y in (_submodule_files(git, full, depth + 1) or [])]
+        elif x:
+            out.append(x)
+    return out
 
 
 def make_staging(cwd: Path, dst: Path, task: str | None = None) -> tuple[dict[str, str], list[str]]:
@@ -289,6 +306,23 @@ def _quarantine(src: Path, qdir: Path, rel: str) -> Path:
     except (OSError, ValueError) as e:
         out.with_name(out.name + ".error.txt").write_text(str(e), encoding="utf-8")
     return out
+
+
+_CRED_IN_CONFIG = re.compile(r"extraheader\s*=|://[^/\s@:]+:[^/\s@]+@|://(gh[pousr]_|glpat-|github_pat_)[^/\s@]*@|"
+                             r"://[A-Za-z0-9_-]{20,}@", re.I)
+
+
+def _git_config_has_credentials(git: Path) -> bool:
+    """.git/config, config.worktree and the submodules' configs (all mounted read-only into a networked sandbox)."""
+    files = [git / "config", git / "config.worktree", *(git / "modules").rglob("config")]
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if any(_CRED_IN_CONFIG.search(x) for x in lines if not x.lstrip().startswith(("#", ";"))):
+            return True
+    return False
 
 
 def _gitlinks(git: str, cwd: Path) -> list[str]:
@@ -424,6 +458,8 @@ def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[st
         else:
             _apply_one(cwd, rel, None, manifest[rel], alerts, hold)
     for rel, _ in changed:
+        if rel.startswith(".agent/") and rel.split("/")[-1].lower() in ("spec.md", "request.md", "plan.md"):
+            alerts.append(f"{rel}: el worker cambió el encargo de la tarea; guía las fases siguientes, revisarlo")
         if rel.split("/")[-1].lower() in ("claude.md", "agents.md", "gemini.md") and rel not in ignored:
             alerts.append(f"{rel}: lo cambió el worker y lo lee la próxima sesión de Claude: revisar el diff (posible "
                           "inyección de instrucciones)")
@@ -551,11 +587,7 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     if git.is_file():
         print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",
               file=sys.stderr)
-    try:
-        gcfg = (git / "config").read_text(encoding="utf-8", errors="replace") if git.is_dir() else ""
-    except OSError:
-        gcfg = ""
-    if re.search(r"extraheader|://[^/\s@:]+:[^/\s@]+@", gcfg, re.I):
+    if git.is_dir() and _git_config_has_credentials(git):
         raise IsolationError(".git/config tiene credenciales (extraheader o usuario:clave en una URL) y el contenedor, "
                              "que tiene red, vería ese archivo: quítalas (usa un credential helper) y reintenta")
     work = STATE_DIR / "isolation" / f"{run_id}-work"  # .deadline next to the tree, never inside /work

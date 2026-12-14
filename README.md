@@ -305,7 +305,7 @@ error.
   - escrituras que en el host pasarían por un symlink o una junction;
   - archivos que tú cambiaste en el host durante la corrida: gana tu versión.
 
-  Cambios a `CLAUDE.md`/`AGENTS.md` se aplican con una alerta (la próxima sesión los lee: revisa el diff). Antes de
+  Cambios a `spec.md`/`request.md`/`plan.md` de la tarea y a `CLAUDE.md`/`AGENTS.md` se aplican con una alerta (la próxima sesión los lee: revisa el diff). Antes de
   traer nada se confirma que el contenedor ya no existe; si no se puede, no se aplica nada y la copia queda en la
   cuarentena. Si `.git/config` tiene credenciales (`extraheader`, `usuario:clave@` en una URL), la corrida se rechaza:
 el contenedor lo vería y tiene red. El reporte HTML de la tarea solo embebe imágenes de su propia carpeta

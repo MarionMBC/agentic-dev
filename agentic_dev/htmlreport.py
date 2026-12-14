@@ -43,9 +43,14 @@ def _inline(text: str, img_src) -> str:
 
 
 def _inline_plain(text: str, img_src) -> str:
-    t = html.escape(text, quote=True)  # quotes too: a worker-written link cannot break out of href="…"
+    t = html.escape(text.replace("\0", ""), quote=True)  # quotes too: a link cannot break out of href="…"
+    figs: list[str] = []  # built last: link/bold rules must never run over an image's generated attributes
 
     def img(m):
+        figs.append(_figure(m))
+        return f"\0{len(figs) - 1}\0"
+
+    def _figure(m):
         alt, src = m.group(1), html.unescape(m.group(2))
         resolved = img_src(src)
         if resolved is None:  # not one of the task's own screenshots: shown as text, never fetched or embedded
@@ -57,7 +62,7 @@ def _inline_plain(text: str, img_src) -> str:
     t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
-    return t
+    return re.sub(r"\0(\d+)\0", lambda m: figs[int(m.group(1))], t)
 
 
 def md_to_html(md: str, img_src=lambda s: None) -> str:
@@ -115,7 +120,9 @@ def build_html(task_dir: Path, title: str) -> tuple[Path, list[Path]]:
     report = (task_dir / "report.md").read_text(encoding="utf-8")
     pub = task_dir / "publish"
     pub.mkdir(exist_ok=True)
-    shots = sorted((task_dir / "screenshots").glob("*.png")) if (task_dir / "screenshots").exists() else []
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    shots = sorted(p for p in (task_dir / "screenshots").iterdir() if p.suffix.lower() in exts) \
+        if (task_dir / "screenshots").is_dir() else []
     inline = sum(p.stat().st_size for p in shots) * 4 // 3 < INLINE_BUDGET
     extra: list[Path] = []
 
@@ -125,8 +132,8 @@ def build_html(task_dir: Path, title: str) -> tuple[Path, list[Path]]:
     def img_src(src: str) -> str | None:
         """Only the task's own screenshots: report.md may quote text a worker wrote, and a path like
         ../../.claude/.credentials.json must never be embedded or copied into the published page."""
-        if re.match(r"^[a-z][\w+.-]*:", src, re.I) and not re.match(r"^[A-Za-z]:[\\/]", src):
-            return None  # external URL (tracking pixel) or other scheme
+        if re.match(r"^([a-z][\w+.-]*:|[\\/])", src, re.I):
+            return None  # URL, other scheme, absolute or UNC path (resolving \\host\x would open an SMB connection)
         try:
             p = (task_dir / src).resolve()
         except (OSError, ValueError):

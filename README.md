@@ -354,6 +354,10 @@ agentic-dev env add TASK-012 container pg-dev --keep      # compartido: no se bo
 agentic-dev env list
 ```
 
+Un `docker compose up` que recrea los contenedores se vuelve a registrar con el mismo `env add` (actualiza su
+identidad): un compose con otros contenedores no se baja, por si es uno tuyo en la misma carpeta. Un proceso se baja
+con sus hijos; nunca uno de la propia sesión (shell, agente) ni uno que ya no sea el mismo (PID reutilizado).
+
 En modo `full` se borran solos al pasar a DONE; en `guarded` se listan con el comando (`agentic-dev env clean T`)
 para correrlo con autorización. BLOCKED conserva los ambientes, porque la tarea se puede retomar. Al registrar se guarda la identidad (id docker,
 hora de arranque del proceso) y solo se borra si sigue siendo el mismo. Las carpetas solo pueden estar dentro del

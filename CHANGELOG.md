@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.2.0 — 2026-12-13
+
+### Costos (TASK-005)
+- **`agentic-dev costs`**: costo de Claude Code por día, modelo y sesión desde los transcripts locales de todos los
+  perfiles (`~/.claude*`), con ccusage 20.1.2 en modo `--offline` (no sale nada a la red). Muestra cuánto de ese total
+  fue de los workers de agentic-dev. Deja una caché que el panel muestra sin correr npx.
+- **`costs --task T`** y sección «Costo» en el artifact: costo de los workers de la tarea por etiqueta, más las sesiones
+  interactivas de Claude Code donde una llamada a herramienta nombró la tarea dentro del repo (incluye subagentes), sin
+  contar dos veces las sesiones de los workers. El costo de una sesión es una cota superior: la sesión puede haber
+  trabajado otras tareas. Lee todos los perfiles `~/.claude*` aun dentro de Claude Code (`AGENTIC_DEV_COSTS_DIRS` acota).
+- ccusage corre con versión fija, `--offline`, sin telemetría, con un entorno mínimo (sin los tokens del usuario) y
+  fuera del repo (un `node_modules` del proyecto no lo reemplaza).
+- Los workers registran `task` en `workers.jsonl`. El panel suma todas las corridas, no solo las últimas 40.
+- **`install-claude --otel <endpoint>|off`**: export OpenTelemetry nativo de Claude Code (OTLP http/protobuf) en el
+  `settings.json` de usuario de cada perfil, con un marcador para que `off` quite solo lo que agregó agentic-dev.
+  `http://` solo hacia un collector local; uno remoto exige `https://`.
+
+### Corregido
+- `visual` rechaza `--paths` reescritas por Git Bash (`/` → `C:/Program Files/Git/`) antes de capturar, en vez de
+  registrar un fallo falso de VISUAL_QA.
+- Panel: las tablas con scroll se pueden enfocar con el teclado (axe `scrollable-region-focusable`).
+
+### Mejorado
+- `task merge` deja el ledger en el mensaje del merge (hash de la rama, base previa, cómo revertir y re-aplicar,
+  artifact) y en una git note propia (`refs/notes/agentic-ledger`, se ve con `git log --notes=agentic-ledger`) con el
+  comando `git revert -m 1 <hash>` exacto; solo esa ref se pushea con el merge, nunca otras notes.
+
 ## 2.1.0 — 2026-12-13
 
 ### Calidad (TASK-004)

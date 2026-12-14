@@ -240,6 +240,8 @@ def merge_blocking_dirty(root: Path, branch: str, base: str) -> list[str]:
     return sorted(set(staged) | {f for f in dirty if f in touched})
 
 
+LEDGER_REF = "agentic-ledger"  # `git log --notes=agentic-ledger` shows each merge's ledger
+
 def _task_merge(root: Path, st: dict, push: bool) -> int:
     name, base = st.get("branch"), st.get("branch_base") or _integration_branch(root)
     if not name:
@@ -256,7 +258,12 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
         if code != 0 and args[0] == "switch":
             print(f"✗ {' '.join(args)}: {out[-400:]}")
             return 1
-    code, out = _gitc(root, "merge", "--no-ff", name, "-m", f"merge {name} ({st['id']}: {st['title'][:60]})")
+    head = _git(root, "rev-parse", "--short", name)
+    ledger = (f"Ledger {st['id']}: rama {name} @ {head} · {base} antes del merge: {rollback}\n"
+              f"revertir: git revert -m 1 <este merge> · re-aplicar tras revertir: git revert <hash-del-revert>"
+              + (f"\nartifact: {st['artifact_url']}" if st.get("artifact_url") else ""))
+    code, out = _gitc(root, "merge", "--no-ff", name, "-m", f"merge {name} ({st['id']}: {st['title'][:60]})",
+                      "-m", ledger)
     if code != 0:
         _gitc(root, "merge", "--abort")
         _gitc(root, "switch", name)
@@ -265,11 +272,22 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
         return 1
     st["merge_commit"] = _git(root, "rev-parse", "--short", "HEAD")
     st["merge_rollback"] = rollback
-    msg = f"merge {st['merge_commit']} en {base} · rollback {rollback}"
+    # the exact hash only exists after the commit: a git note carries the copy-paste revert command
+    # own notes ref: pushing it never publishes other notes the user keeps in refs/notes/commits
+    ncode, nout = _gitc(root, "notes", "--ref", LEDGER_REF, "add", "-f", "-m",
+                        ledger.replace("<este merge>", st["merge_commit"]), "HEAD")
+    msg = f"merge {st['merge_commit']} en {base} · rollback {rollback} · revertir: git revert -m 1 {st['merge_commit']}"
+    if ncode != 0:
+        msg += f" · git note FALLÓ (el ledger queda solo en el mensaje del merge): {nout[-200:]}"
     if push:
         code, out = _gitc(root, "push", "origin", base)
         msg += " · push ok" if code == 0 else f" · push FALLÓ: {out[-300:]}"
         _gitc(root, "push", "origin", name)
+        if ncode == 0:
+            code, out = _gitc(root, "push", "origin", f"refs/notes/{LEDGER_REF}")
+            if code != 0:  # remote notes diverged (another machine): never force, report
+                msg += (f" · push de notes FALLÓ (`git fetch origin refs/notes/{LEDGER_REF}:refs/notes/ledger-origin && "
+                        f"git notes --ref {LEDGER_REF} merge refs/notes/ledger-origin`): {out[-200:]}")
     taskstate.save(root, st)
     if st.get("youtrack_issue"):
         m = youtrack.push(root, st, "comment", text=f"[{st['id']}] Mergeado por agentic-dev: {msg}. Rama {name}. "
@@ -639,10 +657,15 @@ def cmd_visual(a) -> int:
     root = find_root()
     vcfg = gates.load_config(root).get("visual", {})
     td = _task_dir(root, a.task)
+    paths = a.paths.split(",") if a.paths else vcfg.get("paths", ["/"])
+    mangled = [x for x in paths if re.match(r"[A-Za-z]:[\\/]", x)]
+    if mangled:  # Git Bash/MSYS rewrote "/x" into "C:/Program Files/Git/x": refuse before it records a bogus failure
+        print(f"--paths parece convertida por Git Bash ({mangled[0]!r}): usa rutas web (/, /login) y corre con "
+              "MSYS_NO_PATHCONV=1 en Git Bash. No se capturó nada.")
+        return 2
     out = (td / "screenshots") if td else root / ".agent" / "reports" / "screenshots"
     out.mkdir(parents=True, exist_ok=True)
-    r = visual.capture(root, out, a.url or vcfg.get("base_url"), a.label,
-                       a.paths.split(",") if a.paths else vcfg.get("paths", ["/"]),
+    r = visual.capture(root, out, a.url or vcfg.get("base_url"), a.label, paths,
                        a.viewports.split(",") if a.viewports else vcfg.get("viewports", ["desktop", "mobile"]),
                        dev_command=vcfg.get("dev_command"), start=a.start, full=a.full, selector=a.selector,
                        a11y=a.a11y or vcfg.get("a11y", "report"),
@@ -671,6 +694,7 @@ def cmd_artifact(a) -> int:
         p = artifacts.build(root, a.task)
         print(f"artifact publicado registrado: {a.url} (report regenerado: {p})")
         return 0
+    _task_costs(root, a.task)
     p = artifacts.build(root, a.task)
     st = taskstate.load(root, a.task)
     print(f"artifact: {p}")
@@ -789,10 +813,50 @@ def cmd_install_hermes(a) -> int:
 
 def cmd_install_claude(a) -> int:
     from . import claude_setup
-    lines = claude_setup.install(check=a.check)
+    if a.otel and a.otel != "off":
+        try:
+            claude_setup.otel_env(a.otel)
+        except ValueError as e:
+            print(e)
+            return 2
+    lines = claude_setup.install(check=a.check, otel=a.otel)
     for line in lines:
         print(line)
     return 1 if a.check and lines != ["todo al día"] else 0
+
+
+def _task_costs(root: Path, tid: str) -> None:
+    """costs.md for the artifact. Best effort: a missing npx/ccusage never blocks the artifact (config costs.auto)."""
+    from . import costs
+    if (gates.load_config(root).get("costs") or {}).get("auto", True) is False:
+        return
+    td = _task_dir(root, tid)
+    if not td:
+        return
+    try:
+        st = taskstate.load(root, tid)
+        rep = costs.task_report(st["id"], td, st.get("created"), timeout=60)  # never hold the artifact for long
+        (td / "costs.md").write_text(costs.task_markdown(rep), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 — cost is informational
+        print(f"costo de la tarea no calculado: {e}")
+
+
+def cmd_costs(a) -> int:
+    from . import costs
+    if a.task:
+        root = find_root()
+        td = _task_dir(root, a.task)
+        if not td:
+            print(f"tarea {a.task} no encontrada")
+            return 1
+        st = taskstate.load(root, a.task)
+        rep = costs.task_report(st["id"], td, st.get("created"))
+        (td / "costs.md").write_text(costs.task_markdown(rep), encoding="utf-8")
+        print(json.dumps(rep, indent=2, ensure_ascii=False) if a.json else costs.task_markdown(rep))
+        return 1 if rep.get("error") else 0
+    rep = costs.summary(days=max(1, a.days))
+    print(json.dumps(rep, indent=2, ensure_ascii=False) if a.json else costs.summary_markdown(rep))
+    return 1 if rep.get("error") else 0
 
 
 def cmd_doctor(a) -> int:
@@ -1006,7 +1070,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sp.add_parser("install-claude", help="comandos /agentic-dev(-v1), subagentes reviewer y hooks en los perfiles de Claude Code")
     p.add_argument("--check", action="store_true", help="solo reportar diferencias (exit 1 si hay)")
+    p.add_argument("--otel", metavar="ENDPOINT|off",
+                   help="exportar métricas/eventos de costo de Claude Code por OTLP http/protobuf (p. ej. "
+                        "http://localhost:4318); `off` quita lo que agregó agentic-dev")
     p.set_defaults(fn=cmd_install_claude)
+
+    p = sp.add_parser("costs", help="costo de Claude Code (ccusage) y de los workers, por día, sesión o tarea")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--task", help="costo atribuido a una tarea (escribe costs.md en sus artifacts)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_costs)
     sp.add_parser("doctor", help="verificar instalación").set_defaults(fn=cmd_doctor)
 
     p = sp.add_parser("run", help="lanzar Hermes con el orquestador en el repo actual")

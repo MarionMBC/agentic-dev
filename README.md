@@ -149,7 +149,9 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev rules init` | Reglas estructurales ast-grep (`sgconfig.yml` + `.agent/rules/`) contra errores típicos de agentes; activa el gate `structural` |
 | `agentic-dev security [--task T] [--only secrets,deps,sast,config,actions]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (globs por segmento: `*` no cruza `/`, `**` = cualquier profundidad; cada patrón debe anclarse en una carpeta literal; los secretos nunca se excluyen; config inválida = exit 2; el reporte muestra cuántos hallazgos se excluyeron) |
 | `agentic-dev visual --task T --label before\|after --start [--paths /a,/b] [--a11y report\|strict] [--lighthouse report\|strict]` | Screenshots, consola, red, axe-core WCAG 2.1 AA y scores Lighthouse |
-| `agentic-dev artifact build T` | Genera `report.md` |
+| `agentic-dev artifact build T` | Genera `report.md` (con la sección «Costo» de la tarea; `"costs": {"auto": false}` la apaga) |
+| `agentic-dev costs [--days 7] [--task T] [--json]` | Costo de Claude Code por día, modelo y sesión (ccusage 20.1.2, offline, todos los perfiles `~/.claude*`) y de los workers; con `--task`, lo atribuido a la tarea (`costs.md`) |
+| `agentic-dev install-claude --otel http://localhost:4318\|off` | Activa (u apaga) el export OpenTelemetry nativo de Claude Code (métricas `claude_code.cost.usage`/`token.usage`) en los perfiles; nunca pisa una telemetría configurada a mano; `http://` solo hacia un collector local (remoto: `https://`) |
 | `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |
 | `agentic-dev run "pedido" [--oneshot]` | Lanza Hermes con el orquestador precargado |
 | `agentic-dev install-hermes` / `doctor` | Integración con Hermes y diagnóstico |

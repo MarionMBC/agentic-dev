@@ -71,7 +71,8 @@ con ese motivo literal.
 
 ## 1c. Artifact publicado — obligatorio en toda tarea
 Al llegar a ARTIFACT (también si quedó BLOCKED):
-1. `agentic-dev artifact build T` → genera `report.md` y `publish/index.html` (una página con las capturas inline).
+1. `agentic-dev artifact build T` → genera `report.md` y `publish/index.html` (una página con las capturas inline) y
+   `costs.md` con el costo de la tarea (workers + sesiones de Claude Code que la trabajaron).
 2. Publica ese HTML con `mcp__claude-artifacts__publish_files` (`as: index.html`; si el build listó capturas aparte,
    súbelas también con `as: screenshots/<nombre>`), title `<TASK> — <título>`, icon `report`. Si la tarea ya tiene
    `artifact_url`, republica con `slug` + `base_version` (get_artifact) en vez de crear otro.

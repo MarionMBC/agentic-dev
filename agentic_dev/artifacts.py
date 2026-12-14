@@ -13,7 +13,7 @@ from .util import now_iso, redact
 SECTIONS = [
     ("request.md", "Solicitud original"), ("spec.md", "Especificación"), ("plan.md", "Plan ejecutado"),
     ("implementation.md", "Implementación y decisiones técnicas"), ("tests.md", "Tests"),
-    ("review.md", "Code review"), ("security.md", "Seguridad"), ("visual.md", "Visual QA"),
+    ("review.md", "Code review"), ("security.md", "Seguridad"), ("visual.md", "Visual QA"), ("costs.md", "Costo"),
 ]
 RESEARCH_SECTIONS = [
     ("request.md", "Solicitud original"), ("verdict.md", "Veredicto"), ("survey.md", "Estado del arte"),

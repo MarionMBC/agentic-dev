@@ -7,8 +7,10 @@ only reports what differs.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -159,7 +161,58 @@ def _write_settings(sp: Path, settings: dict) -> None:
     os.replace(tmp, sp)
 
 
-def install(check: bool = False) -> list[str]:
+OTEL_MARK = "AGENTIC_DEV_OTEL"  # set together with the keys below: `--otel off` removes only what agentic-dev added
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback  # "127.evil.com" is a hostname, not 127/8
+    except ValueError:
+        return False
+
+
+def otel_env(endpoint: str) -> dict[str, str]:
+    """Claude Code's native OpenTelemetry export (metrics claude_code.cost.usage / token.usage + api_request events)."""
+    if not re.fullmatch(r"https?://([\w.-]+|\[[0-9a-fA-F:]+\])(:\d+)?(/[\w./-]*)?", endpoint):
+        raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta]; IPv6 entre "
+                         "corchetes)")
+    host = re.match(r"https?://(\[[^\]]+\]|[^/:]+)", endpoint).group(1).strip("[]").lower()
+    if endpoint.startswith("http://") and not _loopback(host):
+        raise ValueError(f"endpoint OTLP remoto sin TLS: {endpoint!r} (las métricas llevan cuenta y organización; "
+                         "usa https:// o un collector local)")
+    return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/")}
+
+
+def merge_otel(settings: dict, endpoint: str) -> list[str]:
+    """Set (endpoint) or remove ("off") the OTel env in user settings. The marker lists the keys agentic-dev added:
+    `off` removes only those, never telemetry the user configured by hand (even with identical values)."""
+    env = settings.setdefault("env", {})
+    if not isinstance(env, dict):
+        raise ValueError("settings.env no es un objeto")
+    ours = [k for k in (env.get(OTEL_MARK) or "").split(",") if k]
+    if endpoint == "off":
+        if not ours:
+            return []
+        for k in ours:
+            env.pop(k, None)
+        env.pop(OTEL_MARK, None)
+        return ["OTel desactivado"]
+    want = otel_env(endpoint)
+    if any(k in env and env[k] != v and k not in ours for k, v in want.items()):
+        raise ValueError("telemetría OTel ya configurada a mano en settings.env: no se pisa")
+    added = [k for k, v in want.items() if k not in env or k in ours]
+    if all(env.get(k) == v for k, v in want.items()) and set(added) == set(ours):
+        return []
+    env.update({k: want[k] for k in added})
+    if added:
+        env[OTEL_MARK] = ",".join(sorted(added))
+    return [f"OTel → {want['OTEL_EXPORTER_OTLP_ENDPOINT']}"]
+
+
+def install(check: bool = False, otel: str | None = None) -> list[str]:
     lines = []
     bd = bin_dir()
     for rel in BIN_FILES:
@@ -180,6 +233,11 @@ def install(check: bool = False) -> list[str]:
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue
+        if otel:
+            try:
+                changes += merge_otel(settings, otel)
+            except ValueError as e:  # hooks/commands still installed; only the OTel part is refused
+                lines.append(f"{prof}: OTel no aplicado: {e}")
         if changes:
             lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
             if not check:

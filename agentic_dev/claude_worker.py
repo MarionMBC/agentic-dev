@@ -223,7 +223,8 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
     rec = {"at": now_iso(), "cwd": str(cwd), "label": label, "model": mid, "exit_code": code,
            "is_error": bool(parsed.get("is_error")) or code != 0, "seconds": secs,
            "cost_usd": parsed.get("total_cost_usd"), "turns": parsed.get("num_turns"),
-           "session_id": parsed.get("session_id"), "prompt": redact(prompt[:300])}
+           "session_id": parsed.get("session_id"), "prompt": redact(prompt[:300]),
+           "task": (m.group(0) if task_dir and (m := re.match(r"TASK-\d+", task_dir.name)) else None)}
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with WORKERS_LOG.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")

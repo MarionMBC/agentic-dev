@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -164,11 +165,21 @@ def detect_rule_langs(root: Path, limit: int = 20000) -> set[str]:
     return found
 
 
+def _inside(root: Path, p: Path) -> bool:
+    """No symlink on the way and the resolved path stays inside the repo (a hostile repo can't redirect writes)."""
+    rel = p.relative_to(root)
+    if any((root / Path(*rel.parts[:i + 1])).is_symlink() for i in range(len(rel.parts))):
+        return False
+    return p.resolve().is_relative_to(root.resolve())
+
+
 def rules_init(root: Path, langs: set[str] | None = None) -> list[str]:
     """Create sgconfig.yml + .agent/rules/<lang>.yml. Never overwrites existing files (humans own them)."""
     langs = langs if langs is not None else detect_rule_langs(root)
     actions = []
     cfg = root / "sgconfig.yml"
+    if not _inside(root, cfg):
+        return ["sgconfig.yml es un symlink o apunta fuera del repo: no se tocó"]
     if cfg.exists():
         if ".agent/rules" not in cfg.read_text(encoding="utf-8", errors="replace"):
             actions.append("sgconfig.yml ya existe (sin .agent/rules en ruleDirs: agregarlo a mano)")
@@ -176,11 +187,15 @@ def rules_init(root: Path, langs: set[str] | None = None) -> list[str]:
         cfg.write_text(SGCONFIG, encoding="utf-8")
         actions.append("creado sgconfig.yml")
     rules_dir = root / ".agent" / "rules"
+    if not _inside(root, rules_dir):
+        return actions + [".agent/rules es un symlink o apunta fuera del repo: no se tocó"]
     rules_dir.mkdir(parents=True, exist_ok=True)
     for lang in sorted(langs):
         name, body = _LANG_FILES[lang]
         p = rules_dir / name
-        if p.exists():
+        if not _inside(root, p):
+            actions.append(f".agent/rules/{name} es un symlink: no se tocó")
+        elif p.exists():
             actions.append(f"conservado .agent/rules/{name}")
         else:
             p.write_text(body(), encoding="utf-8")
@@ -227,6 +242,8 @@ def resolve_base(root: Path, base: str | None) -> tuple[str | None, str | None]:
     """(usable ref, problem). Falls back to origin/<base> when only the remote branch exists."""
     if not base:
         return None, None
+    if base.startswith("-"):
+        return None, f"base inválida: `{base}`"
     for ref in (base, f"origin/{base}"):
         if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=root,
                           capture_output=True).returncode == 0:
@@ -252,7 +269,7 @@ def changed_sources(root: Path, base: str | None) -> list[str]:
 
 
 def split_safe(paths: list[str]) -> tuple[list[str], list[str]]:
-    safe = [x for x in paths if _SAFE_PATH.match(x)]
+    safe = [x for x in paths if _SAFE_PATH.fullmatch(x)]
     return safe, [x for x in paths if x not in safe]
 
 
@@ -288,10 +305,20 @@ def expand_placeholders(cmd: str, files: list[str], changed: list[str] | None = 
     return _PLACEHOLDER_RX.sub(lambda m: values[m.group(1)], cmd)
 
 
+MUTATION_REPORTS = ("reports/mutation/mutation.json", "mutants/mutmut-cicd-stats.json")
+
+
+def clear_mutation_reports(root: Path) -> None:
+    """Before the gate runs: only a report this run writes can be scored."""
+    for rel in MUTATION_REPORTS:
+        (root / rel).unlink(missing_ok=True)
+
+
 def mutation_score(root: Path, since: float = 0.0) -> dict | None:
     """Score from the newest report written after `since` (epoch): Stryker mutation.json or mutmut cicd stats."""
     stryker = root / "reports" / "mutation" / "mutation.json"
-    if stryker.exists() and stryker.stat().st_mtime >= since:
+    now = time.time() + 5
+    if stryker.exists() and since <= stryker.stat().st_mtime <= now:
         try:
             data = json.loads(stryker.read_text(encoding="utf-8"))
             counts: dict[str, int] = {}
@@ -306,7 +333,7 @@ def mutation_score(root: Path, since: float = 0.0) -> dict | None:
         except (ValueError, OSError, AttributeError):
             return {"tool": "stryker", "score": None, "error": "mutation.json ilegible"}
     mutmut = root / "mutants" / "mutmut-cicd-stats.json"
-    if mutmut.exists() and mutmut.stat().st_mtime >= since:
+    if mutmut.exists() and since <= mutmut.stat().st_mtime <= now:
         try:
             s = json.loads(mutmut.read_text(encoding="utf-8"))
             detected = int(s.get("killed", 0)) + int(s.get("timeout", 0))
@@ -331,6 +358,8 @@ def chromium_path(visual_dir: Path) -> str | None:
         return None
 
 
+# Chrome refuses to start sandboxed only as root (containers); everywhere else keep its sandbox on
+_NO_SANDBOX = " --no-sandbox" if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0 else ""
 _CMD_UNSAFE = re.compile(r'[&|^%!<>"\r\n]')
 
 
@@ -357,7 +386,7 @@ def lighthouse_run(url: str, out_json: Path, desktop: bool, chrome: str | None, 
     marker = f"--agentic-dev-run={uuid.uuid4().hex}"  # ignored by Chrome; lets us find it if it escapes the tree
     cmd = [*npx, "-y", f"lighthouse@{LIGHTHOUSE_PIN}", url, "--output=json", f"--output-path={out_json}", "--quiet",
            "--only-categories=" + ",".join(LIGHTHOUSE_CATEGORIES),
-           f"--chrome-flags=--headless=new --no-sandbox --disable-gpu {marker}"]
+           f"--chrome-flags=--headless=new --disable-gpu{_NO_SANDBOX} {marker}"]
     if desktop:
         cmd.append("--preset=desktop")
     env = {**os.environ, **({"CHROME_PATH": chrome} if chrome else {})}

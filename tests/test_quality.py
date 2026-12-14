@@ -409,3 +409,44 @@ def test_placeholder_inside_template_quotes_fails(repo, tpl):
     _gates_cfg(repo, {"structural": tpl})
     g = gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]
     assert g["status"] == "failed" and "entre comillas" in g["reason"]
+
+
+def test_rules_init_never_writes_through_symlinks(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside.yml"
+    try:
+        (root / "sgconfig.yml").symlink_to(outside)  # dangling: exists() is False
+    except OSError:
+        pytest.skip("symlinks not permitted here")
+    assert "symlink" in quality.rules_init(root, {"python"})[0]
+    assert not outside.exists()
+    (root / "sgconfig.yml").unlink()
+    (root / ".agent").mkdir()
+    (root / ".agent" / "rules").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    assert any("symlink" in a for a in quality.rules_init(root, {"python"}))
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_mutation_reports_from_the_future_or_before_the_run_are_ignored(repo):
+    rep = repo / "reports" / "mutation"
+    rep.mkdir(parents=True)
+    f = rep / "mutation.json"
+    f.write_text(json.dumps({"files": {"a": {"mutants": [{"status": "Killed"}]}}}), encoding="utf-8")
+    future = time.time() + 3600
+    os.utime(f, (future, future))
+    assert quality.mutation_score(repo, since=time.time() - 10) is None
+
+
+def test_mutation_gate_clears_planted_reports_before_running(repo):
+    rep = repo / "reports" / "mutation"
+    rep.mkdir(parents=True)
+    (rep / "mutation.json").write_text(json.dumps({"files": {"a": {"mutants": [{"status": "Killed"}]}}}), encoding="utf-8")
+    (repo / "src" / "planted.py").write_text("x = 2\n", encoding="utf-8")
+    _gates_cfg(repo, {"mutation": "echo {files}"}, {"mutation": "strict"})
+    g = gates.run_gates(repo, only=["mutation"], base="main")["gates"]["mutation"]
+    assert g["status"] == "failed" and not (rep / "mutation.json").exists()
+
+
+def test_base_that_looks_like_an_option_is_rejected(repo):
+    assert quality.resolve_base(repo, "--output=x")[1].startswith("base inválida")

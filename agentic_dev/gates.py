@@ -88,6 +88,8 @@ def run_gates(root: Path, only: list[str] | None = None, timeout: int = 1200, ba
         if cmd is None:
             results["gates"][gate] = {"status": "skipped", "reason": note}
             continue
+        if gate == "mutation":
+            quality.clear_mutation_reports(root)
         started = time.time()
         r = run(cmd, root, timeout=timeout)
         r["status"] = "passed" if r["ok"] else "failed"

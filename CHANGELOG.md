@@ -17,6 +17,11 @@
   `settings.json` de usuario de cada perfil, con un marcador para que `off` quite solo lo que agregó agentic-dev.
   `http://` solo hacia un collector local; uno remoto exige `https://`.
 
+### Corregido
+- `visual` rechaza `--paths` reescritas por Git Bash (`/` → `C:/Program Files/Git/`) antes de capturar, en vez de
+  registrar un fallo falso de VISUAL_QA.
+- Panel: las tablas con scroll se pueden enfocar con el teclado (axe `scrollable-region-focusable`).
+
 ### Mejorado
 - `task merge` deja el ledger en el mensaje del merge (hash de la rama, base previa, cómo revertir y re-aplicar,
   artifact) y en una git note propia (`refs/notes/agentic-ledger`, se ve con `git log --notes=agentic-ledger`) con el

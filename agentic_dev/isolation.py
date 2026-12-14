@@ -309,8 +309,9 @@ def _quarantine(src: Path, qdir: Path, rel: str) -> Path:
     return out
 
 
-_CRED_IN_CONFIG = re.compile(r"extraheader\s*=|://[^/\s@:]+:[^/\s@]+@|://(gh[pousr]_|glpat-|github_pat_)[^/\s@]*@",
-                             re.I)
+# token as the URL user: known prefixes, a classic 40-hex GitHub PAT, a 52-char Azure DevOps PAT
+_CRED_IN_CONFIG = re.compile(r"extraheader\s*=|://[^/\s@:]+:[^/\s@]+@|://(gh[pousr]_|glpat-|github_pat_)[^/\s@]*@|"
+                             r"://([0-9a-f]{40}|[a-z0-9]{52})@", re.I)
 
 
 def _git_config_has_credentials(git: Path) -> bool:
@@ -459,7 +460,8 @@ def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[st
         else:
             _apply_one(cwd, rel, None, manifest[rel], alerts, hold)
     for rel, _ in changed:
-        if rel.lower().startswith(".agent/") and rel.split("/")[-1].lower() in ("spec.md", "request.md", "plan.md"):
+        if rel.lower().startswith(".agent/") and rel.split("/")[-1].lower() in ("spec.md", "request.md", "plan.md",
+                                                                                           "security.md", "verdict.md"):
             alerts.append(f"{rel}: el worker cambió el encargo de la tarea; guía las fases siguientes, revisarlo")
         if rel.split("/")[-1].lower() in ("claude.md", "agents.md", "gemini.md") and rel not in ignored:
             alerts.append(f"{rel}: lo cambió el worker y lo lee la próxima sesión de Claude: revisar el diff (posible "

@@ -59,10 +59,17 @@ def _inline_plain(text: str, img_src) -> str:
 
     t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
     # \0 excluded: an image placeholder inside a link would put a <figure> (and its quotes) into href="…"
-    t = re.sub(r"(?<!!)\[([^\]\0]+)\]\((https?://[^)\s\0]+)\)", r'<a href="\2">\1</a>', t)
-    t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
+    links: list[str] = []  # placeholders too: bold must not run inside href="…"
+
+    def link(m):
+        links.append(f'<a href="{m.group(2)}">{m.group(1)}</a>')
+        return f"\0L{len(links) - 1}\0"
+
+    t = re.sub(r"(?<!!)\[([^\]\0]+)\]\((https?://[^)\s\0]+)\)", link, t)
+    t = re.sub(r"\*\*([^*\0]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
+    t = re.sub(r"\0L(\d+)\0", lambda m: links[int(m.group(1))], t)
     return re.sub(r"\0(\d+)\0", lambda m: figs[int(m.group(1))], t)
 
 

@@ -720,6 +720,7 @@ def test_report_link_inside_image_alt_cannot_inject_attributes(tmp_path):
     ('[remote "o"]\n\turl = https://u:p@host/r.git\n', True),
     ('[remote "o"]\n\turl = https://ghp_abc123@github.com/a/b.git\n', True),
     ('[remote "o"]\n\turl = https://a_very_long_bitbucket_username@bitbucket.org/a/b.git\n', False),
+    ('[remote "o"]\n\turl = https://' + "ab12" * 10 + '@github.com/a/b.git\n', True),
 ])
 def test_git_config_credentials_detection(tmp_path, cfg, bad):
     (tmp_path / "config").write_text(cfg, encoding="utf-8")
@@ -769,3 +770,16 @@ def test_report_links_cannot_inject_attributes():
 def test_report_sections_demoted_even_when_indented(tmp_path):
     from agentic_dev.artifacts import _demote
     assert _demote("   ## Quality gates\n```\n## kept\n```\n#### x") == "### Quality gates\n```\n## kept\n```\n##### x"
+    assert _demote("# T\n#\tFake\n```\n    # comment") == "```\n    # comment\n```"  # h1 dropped, open fence closed
+
+
+def test_report_bold_never_inside_href():
+    from agentic_dev.htmlreport import md_to_html
+    h = md_to_html("[a **b**](https://h/**x**y) **z**")
+    assert '<a href="https://h/**x**y">' in h and "<strong>z</strong>" in h
+
+
+def test_lean_project_of_the_task_stays_in_quarantine():
+    for name in ("Main.lean", "lakefile.lean", "lakefile.toml", "lean-toolchain", "lake-manifest.json"):
+        assert isolation._protected(f".agent/artifacts/T/formal/{name}", "T")
+    assert not isolation._protected(".agent/artifacts/T/notes.md", "T")

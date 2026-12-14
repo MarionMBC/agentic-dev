@@ -87,7 +87,7 @@ def _lighthouse(url: str, out_dir: Path, label: str, summary: dict, mode: str, m
         key = (pg["path"], desktop)
         if key not in done:
             slug = (re.sub(r"[^\w-]+", "_", pg["path"].strip("/"))[:40] or "root") + "-" + \
-                hashlib.sha1(pg["path"].encode()).hexdigest()[:6]  # unique per path: '/' vs '/root', '/a/b' vs '/a_b'
+                hashlib.sha256(pg["path"].encode()).hexdigest()[:8]  # unique per path: '/' vs '/root', '/a/b' vs '/a_b'
             out_json = out_dir / f"{label}-lighthouse-{'desktop' if desktop else 'mobile'}-{slug}.json"
             done[key] = quality.lighthouse_run(url.rstrip("/") + pg["path"], out_json, desktop, chrome)
         lh = done[key]

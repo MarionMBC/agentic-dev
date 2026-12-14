@@ -364,13 +364,16 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
     out = Path(tempfile.mkdtemp(prefix="agentic-sec-"))
     (root / ".agent" / "reports" / "_tmp").mkdir(parents=True, exist_ok=True)
     results = {"ran_at": now_iso(), "fail_on": fail_on, "scanners": {}}
-    for name, fn in SCANNERS.items():
-        if only and name not in only:
-            continue
-        try:
-            results["scanners"][name] = fn(root, out)
-        except Exception as e:  # a broken scanner must not look like a clean one
-            results["scanners"][name] = {"tool": name, "status": "error", "error": str(e), "findings": []}
+    try:
+        for name, fn in SCANNERS.items():
+            if only and name not in only:
+                continue
+            try:
+                results["scanners"][name] = fn(root, out)
+            except Exception as e:  # a broken scanner must not look like a clean one
+                results["scanners"][name] = {"tool": name, "status": "error", "error": str(e), "findings": []}
+    finally:  # the scanners' raw output is parsed above: their scratch dir is never needed again
+        shutil.rmtree(out, ignore_errors=True)
     results["excluded"] = {"patterns": list(exclude or []), "findings": apply_exclude(results, exclude)}
     all_f = [f for s in results["scanners"].values() for f in s["findings"]]
     counts = {s: sum(1 for f in all_f if f["severity"] == s) for s in SEV_ORDER}

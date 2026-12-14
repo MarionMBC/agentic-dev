@@ -575,6 +575,9 @@ def ensure_image(timeout: int = 1800) -> None:
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if r.returncode != 0:
         raise IsolationError(f"docker build falló: {(r.stderr or r.stdout).strip()[-400:]}")
+    from . import cleanup
+    for img in cleanup.prune_worker_images(WORKER_IMAGE):  # ~1 GB each, never used again once the tag changed
+        print(f"borrada la imagen vieja {img}", flush=True)
 
 
 def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, environ: dict | None = None,
@@ -589,6 +592,8 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         raise IsolationError(f"sin credenciales para el contenedor: ni {', '.join(TOKEN_VARS)} ni {cred}")
     run_id = uuid.uuid4().hex[:12]
     _prune_stale(STATE_DIR / "isolation")
+    from . import cleanup
+    cleanup.prune_quarantine()  # older than policy quarantine_days (14): nobody reviews it anymore
     git = cwd / ".git"
     if git.is_file():
         print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",

@@ -138,7 +138,7 @@ def test_ensure_image_builds_once(monkeypatch):
     monkeypatch.setattr(isolation, "which", lambda name: "docker")
     monkeypatch.setattr(isolation.subprocess, "run", run)
     isolation.ensure_image()
-    assert calls == ["image", "build"]
+    assert calls == ["image", "build", "image"]  # inspect, build, then list the old worker images to prune
 
 
 # ------------------------------------------------------------------ wsl

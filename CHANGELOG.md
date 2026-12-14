@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.5.0 — 2026-12-14
+
+### Sin ambientes basura (TASK-008)
+- `agentic-dev env add T <tipo> <ref> [--keep]` registra lo que un agente levanta para una tarea: `container`,
+  `network`, `compose`, `image`, `worktree`, `dir`, `process`. Al llegar a DONE se borra solo (modo `full`; en
+  `guarded` se lista con el comando para hacerlo con autorización); BLOCKED lo conserva para retomar; `--keep` lo
+  deja (base de desarrollo compartida). `env list` y `env clean T`.
+- Los volúmenes de docker no se borran nunca (regla `docker-volume-loss` del guard, en todo modo): un compose se baja
+  sin borrar sus volúmenes y el aviso los nombra, para borrarlos a mano si sobran.
+- Nunca borra lo que no reconoce: se rechazan el repo y sus ancestros, home, la raíz de una unidad, `~/.agentic-dev`,
+  carpetas con `.git`, symlinks y junctions (al registrar y otra vez al borrar); el árbol principal no es un worktree
+  borrable; un PID 0/1 o el propio, tampoco.
+- `agentic-dev security` borra su carpeta temporal (había 1117 `agentic-sec-*` acumuladas en `%TEMP%`).
+- Construir una imagen nueva del worker borra las viejas (1,15 GB cada una).
+- La cuarentena de los workers aislados se purga a los 14 días (`policy.json` → `quarantine_days`).
+- `task merge` borra la rama de la tarea (local y remota) tras mergear, en modo `full`; su cabeza queda en el ledger.
+- `agentic-dev clean` lista la basura (temporales del escáner, cuarentena vencida, imágenes viejas, ramas mergeadas
+  de tareas DONE, ambientes sin bajar, carpetas `tmp*` sueltas en el repo); `clean --yes` la borra. El guard pide
+  autorización a un agente en modo guarded antes de `clean --yes` o `env clean`.
+- Skills y subagentes revisores: registrar cada ambiente al crearlo; scripts y sondas fuera del repo, borrados al
+  terminar.
+
 ## 2.4.0 — 2026-12-13
 
 ### Workers aislados (TASK-007)

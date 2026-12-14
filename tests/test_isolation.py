@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -17,6 +18,13 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setattr(isolation, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(claude_worker, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(isolation, "which", lambda name: name)
+    real = subprocess.run
+
+    def run(cmd, *a, **kw):  # no docker daemon in tests: the container is always already gone
+        if cmd[:1] == ["docker"] and cmd[1:2] in (["rm"], ["inspect"], ["kill"]):
+            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+        return real(cmd, *a, **kw)
+    monkeypatch.setattr(isolation.subprocess, "run", run)
     return tmp_path / "state"
 
 

@@ -776,7 +776,15 @@ def test_report_sections_demoted_even_when_indented(tmp_path):
 def test_report_bold_never_inside_href():
     from agentic_dev.htmlreport import md_to_html
     h = md_to_html("[a **b**](https://h/**x**y) **z**")
-    assert '<a href="https://h/**x**y">' in h and "<strong>z</strong>" in h
+    assert '<a href="https://h/**x**y">a <strong>b</strong></a>' in h and "<strong>z</strong>" in h
+
+
+@pytest.mark.parametrize("md", ["![a](screenshots/x.png)L5[t](https://h/q)", "![a](screenshots/x.png)L0[t](https://h/q)",
+                                '![a](screenshots/x.png)1[t](https://h/"x)[u](https://e/z)', "![a](x.png)0\x01[t](https://h)"])
+def test_report_image_and_link_placeholders_never_collide(md):
+    from agentic_dev.htmlreport import md_to_html
+    h = md_to_html(md, lambda s: "data:image/png;base64,AA" if s == "screenshots/x.png" else None)
+    assert "\0" not in h and "\1" not in h and h.count("<a href") == md.count("](http")
 
 
 def test_lean_project_of_the_task_stays_in_quarantine():

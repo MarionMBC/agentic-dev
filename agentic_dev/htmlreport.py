@@ -43,7 +43,8 @@ def _inline(text: str, img_src) -> str:
 
 
 def _inline_plain(text: str, img_src) -> str:
-    t = html.escape(text.replace("\0", ""), quote=True)  # quotes too: a link cannot break out of href="…"
+    # \0 marks images and \1 marks links below: never taken from the input, so the two cannot be confused
+    t = html.escape(text.replace("\0", "").replace("\x01", ""), quote=True)  # quotes too: a link cannot break out of href="…"
     figs: list[str] = []  # built last: link/bold rules must never run over an image's generated attributes
 
     def img(m):
@@ -62,14 +63,15 @@ def _inline_plain(text: str, img_src) -> str:
     links: list[str] = []  # placeholders too: bold must not run inside href="…"
 
     def link(m):
-        links.append(f'<a href="{m.group(2)}">{m.group(1)}</a>')
-        return f"\0L{len(links) - 1}\0"
+        text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", m.group(1))
+        links.append(f'<a href="{m.group(2)}">{text}</a>')
+        return f"\x01{len(links) - 1}\x01"
 
-    t = re.sub(r"(?<!!)\[([^\]\0]+)\]\((https?://[^)\s\0]+)\)", link, t)
-    t = re.sub(r"\*\*([^*\0]+)\*\*", r"<strong>\1</strong>", t)
+    t = re.sub(r"(?<!!)\[([^\]\0\x01]+)\]\((https?://[^)\s\0\x01]+)\)", link, t)
+    t = re.sub(r"\*\*([^*\0\x01]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
-    t = re.sub(r"\0L(\d+)\0", lambda m: links[int(m.group(1))], t)
+    t = re.sub(r"\x01(\d+)\x01", lambda m: links[int(m.group(1))], t)
     return re.sub(r"\0(\d+)\0", lambda m: figs[int(m.group(1))], t)
 
 

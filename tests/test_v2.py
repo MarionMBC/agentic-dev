@@ -399,6 +399,17 @@ def test_pretool_guard_unavailable_is_loud(monkeypatch, capsys):
     assert "NO se está aplicando" in capsys.readouterr().err
 
 
+def test_repo_delete_check_only_looks_at_rm_arguments(tmp_path, monkeypatch):
+    """A chain `rm -rf x; git add .` inside a repo used to be read as deleting `.` (the repo): false positive."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    g = cc_hooks._guard()
+    rm = "rm -" + "rf"
+    assert g._deletes_repo_root(f"{rm} build; mkdir -p x && git add .") is None
+    assert g._deletes_repo_root(f"{rm} node_modules && {rm} .") == "."
+    assert g._deletes_repo_root(f"echo hi; {rm} {tmp_path.as_posix()}") == tmp_path.as_posix()
+
+
 def test_verdict_file_label_sanitized_and_redacted(tmp_path, monkeypatch):
     payload = {"structured_output": {"verdict": "PASS", "summary": "token=ghp_" + "a" * 36, "findings": []}}
     monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])

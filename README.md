@@ -145,9 +145,10 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev discover [--json]` | Detecta el stack sin escribir nada |
 | `agentic-dev task new "título" --request "..." [--ui]` | Crea `TASK-NNN` |
 | `agentic-dev task advance\|fail\|retest\|skip\|resume\|status T` | Transiciones de estado (exit 2 = FIX, 3 = BLOCKED, 4 = transición inválida) |
-| `agentic-dev gates [--task T] [--only build,test]` | Ejecuta build, lint, typecheck, format, test y e2e |
+| `agentic-dev gates [--task T] [--only build,test] [--base ref]` | Ejecuta build, lint, structural (ast-grep), typecheck, format, deadcode, test, diff_coverage, mutation (solo archivos cambiados) y e2e; los que no tienen comando quedan «skipped» |
+| `agentic-dev rules init` | Reglas estructurales ast-grep (`sgconfig.yml` + `.agent/rules/`) contra errores típicos de agentes; activa el gate `structural` |
 | `agentic-dev security [--task T] [--only secrets,deps,sast,config,actions]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (globs por segmento: `*` no cruza `/`, `**` = cualquier profundidad; cada patrón debe anclarse en una carpeta literal; los secretos nunca se excluyen; config inválida = exit 2; el reporte muestra cuántos hallazgos se excluyeron) |
-| `agentic-dev visual --task T --label before\|after --start [--paths /a,/b]` | Screenshots y reporte de consola y red |
+| `agentic-dev visual --task T --label before\|after --start [--paths /a,/b] [--a11y report\|strict] [--lighthouse report\|strict]` | Screenshots, consola, red, axe-core WCAG 2.1 AA y scores Lighthouse |
 | `agentic-dev artifact build T` | Genera `report.md` |
 | `agentic-dev learn --search "..."` / `learn --kind common --symptom ... --cause ... --fix ...` | Base de conocimiento de errores (`--global` la comparte entre repos) |
 | `agentic-dev run "pedido" [--oneshot]` | Lanza Hermes con el orquestador precargado |

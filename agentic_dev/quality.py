@@ -1,0 +1,302 @@
+"""V2.1 quality helpers: ast-grep structural rules, mutation testing on changed files, Lighthouse scores.
+
+Everything here is optional and driven by .agent/config.json; a missing tool or config means "skipped", never "passed".
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+from pathlib import Path
+from shutil import which
+
+from .util import redact
+
+AST_GREP_PIN = "0.51.3"     # @ast-grep/cli — pinned, >= 7 days old when chosen (2026-12)
+LIGHTHOUSE_PIN = "13.7.0"
+STRYKER_PIN = "10.1.1"
+MUTMUT_PIN = "3.10.0"
+
+LIGHTHOUSE_CATEGORIES = ("performance", "accessibility", "best-practices", "seo")
+LIGHTHOUSE_MIN = {"performance": 0.5, "accessibility": 0.9, "best-practices": 0.8, "seo": 0.8}
+MUTATION_MIN_SCORE = 60.0
+
+
+# ------------------------------------------------------------------ ast-grep (gate `structural`)
+def ast_grep_cmd() -> str:
+    """`ast-grep` if installed, else the pinned npm package. Not `sg`: on Linux that name is shadow-utils' setgid."""
+    return "ast-grep scan" if which("ast-grep") else f"npx -y -p @ast-grep/cli@{AST_GREP_PIN} ast-grep scan"
+
+
+def _js_rules(lang: str, suffix: str, jsx: bool) -> str:
+    rules = [f"""id: focused-test-{suffix}
+language: {lang}
+severity: error
+message: test enfocado (.only) — el resto de la suite deja de correr
+note: borrar `.only` antes de commitear; los agentes lo dejan al depurar un test
+rule:
+  pattern: $T.only($$$)
+  has:
+    field: function
+    has:
+      field: object
+      regex: ^(it|test|describe|context|suite)$""",
+             f"""id: empty-catch-{suffix}
+language: {lang}
+severity: error
+message: catch vacío — el error se pierde sin rastro
+note: loguear, relanzar o comentar por qué se ignora
+rule:
+  kind: catch_clause
+  has:
+    field: body
+    not:
+      has:
+        any: [{{kind: expression_statement}}, {{kind: return_statement}}, {{kind: throw_statement}},
+              {{kind: if_statement}}, {{kind: lexical_declaration}}, {{kind: comment}}]""",
+             f"""id: no-eval-{suffix}
+language: {lang}
+severity: error
+message: eval / new Function ejecutan texto como código
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: new Function($$$)""",
+             f"""id: ts-suppression-{suffix}
+language: {lang}
+severity: warning
+message: '@ts-ignore / @ts-nocheck ocultan errores de tipos'
+note: preferir @ts-expect-error con motivo, o arreglar el tipo
+rule:
+  kind: comment
+  regex: '@ts-(ignore|nocheck)'"""]
+    if jsx:
+        rules.append(f"""id: dangerous-html-{suffix}
+language: {lang}
+severity: warning
+message: dangerouslySetInnerHTML — XSS si el contenido no está sanitizado
+rule:
+  kind: jsx_attribute
+  regex: ^dangerouslySetInnerHTML""")
+    return "\n---\n".join(rules) + "\n"
+
+
+PY_RULES = """id: py-swallowed-exception
+language: Python
+severity: error
+message: excepción tragada (except … pass)
+note: loguear, relanzar o acotar la excepción; un except que solo hace pass esconde el fallo real
+rule:
+  kind: except_clause
+  has:
+    kind: block
+    has:
+      kind: pass_statement
+    not:
+      has:
+        not:
+          kind: pass_statement
+---
+id: py-shell-true
+language: Python
+severity: error
+message: subprocess con shell=True — inyección de comandos si algún argumento viene de afuera
+note: pasar una lista de argumentos sin shell
+rule:
+  pattern: subprocess.$F($$$ARGS)
+  has:
+    stopBy: end
+    kind: keyword_argument
+    regex: '^shell\\s*=\\s*True$'
+---
+id: py-tls-verify-false
+language: Python
+severity: error
+message: verify=False desactiva la verificación TLS
+rule:
+  kind: keyword_argument
+  regex: '^verify\\s*=\\s*False$'
+---
+id: py-eval
+language: Python
+severity: error
+message: eval/exec ejecutan texto como código
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: exec($$$)
+"""
+
+SGCONFIG = """# agentic-dev: reglas estructurales (ast-grep). Gate `structural` = `ast-grep scan` (severity error falla).
+# Agregar reglas propias del repo en .agent/rules/ (una por error que no debe repetirse).
+ruleDirs:
+  - .agent/rules
+"""
+
+_LANG_FILES = {
+    "python": ("python.yml", lambda: PY_RULES),
+    "typescript": ("typescript.yml", lambda: _js_rules("TypeScript", "ts", jsx=False)),
+    "tsx": ("tsx.yml", lambda: _js_rules("Tsx", "tsx", jsx=True)),
+    "javascript": ("javascript.yml", lambda: _js_rules("JavaScript", "js", jsx=True)),
+}
+_EXT_LANG = {".py": "python", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx",
+             ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript"}
+_SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "dist", "build", ".agent", "__pycache__", ".dart_tool", "target"}
+
+
+def detect_rule_langs(root: Path, limit: int = 20000) -> set[str]:
+    found: set[str] = set()
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for f in filenames:
+            lang = _EXT_LANG.get(Path(f).suffix.lower())
+            if lang:
+                found.add(lang)
+            n += 1
+            if n > limit:
+                return found
+    return found
+
+
+def rules_init(root: Path, langs: set[str] | None = None) -> list[str]:
+    """Create sgconfig.yml + .agent/rules/<lang>.yml. Never overwrites existing files (humans own them)."""
+    langs = langs if langs is not None else detect_rule_langs(root)
+    actions = []
+    cfg = root / "sgconfig.yml"
+    if cfg.exists():
+        if ".agent/rules" not in cfg.read_text(encoding="utf-8", errors="replace"):
+            actions.append("sgconfig.yml ya existe (sin .agent/rules en ruleDirs: agregarlo a mano)")
+    else:
+        cfg.write_text(SGCONFIG, encoding="utf-8")
+        actions.append("creado sgconfig.yml")
+    rules_dir = root / ".agent" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    for lang in sorted(langs):
+        name, body = _LANG_FILES[lang]
+        p = rules_dir / name
+        if p.exists():
+            actions.append(f"conservado .agent/rules/{name}")
+        else:
+            p.write_text(body(), encoding="utf-8")
+            actions.append(f"creado .agent/rules/{name}")
+    if not langs:
+        actions.append("sin lenguajes con reglas iniciales (Python/JS/TS): agregar reglas propias en .agent/rules/")
+    return actions
+
+
+# ------------------------------------------------------------------ mutation testing (gate `mutation`)
+SOURCE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".dart", ".go", ".rs", ".java",
+              ".kt", ".cs", ".php", ".rb", ".vue", ".svelte"}
+_TEST_RX = re.compile(r"(^|/)(tests?|__tests__|__mocks__|specs?|e2e|integration_test|test_driver)/"
+                      r"|[._-](test|spec|e2e)\.[a-z]+$|(^|/)(tests?|specs?)\.[a-z]+$|(^|/)test_[^/]*\.py$"
+                      r"|_test\.(py|go|dart)$|(^|/)conftest\.py$")
+PLACEHOLDERS = ("{files}", "{files_csv}", "{modules}")
+
+
+def _git_lines(root: Path, *args: str) -> list[str]:
+    p = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return [line.strip() for line in p.stdout.splitlines() if line.strip()] if p.returncode == 0 else []
+
+
+def changed_sources(root: Path, base: str | None) -> list[str]:
+    """Source files (not tests) changed vs `base` (committed) plus uncommitted changes, that still exist."""
+    files: list[str] = []
+    if base:
+        files += _git_lines(root, "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD")
+    files += _git_lines(root, "diff", "--name-only", "--diff-filter=ACMR", "HEAD")
+    files += _git_lines(root, "ls-files", "--others", "--exclude-standard")
+    out = []
+    for f in dict.fromkeys(f.replace("\\", "/") for f in files):
+        if Path(f).suffix.lower() in SOURCE_EXT and not _TEST_RX.search(f) and (root / f).is_file():
+            out.append(f)
+    return out
+
+
+def _quote(s: str) -> str:
+    return subprocess.list2cmdline([s]) if os.name == "nt" else shlex.quote(s)
+
+
+def expand_placeholders(cmd: str, files: list[str]) -> str:
+    """{files} → quoted, space-separated paths · {files_csv} → comma-joined (Stryker --mutate) ·
+    {modules} → mutmut 3 mutant-name globs for changed .py files (pkg.mod.*)."""
+    mods = [_quote(f[:-3].replace("/", ".").removeprefix("src.") + ".*") for f in files if f.endswith(".py")]
+    return (cmd.replace("{files_csv}", _quote(",".join(files)))
+               .replace("{files}", " ".join(_quote(f) for f in files))
+               .replace("{modules}", " ".join(mods)))
+
+
+def mutation_score(root: Path, since: float = 0.0) -> dict | None:
+    """Score from the newest report written after `since` (epoch): Stryker mutation.json or mutmut cicd stats."""
+    stryker = root / "reports" / "mutation" / "mutation.json"
+    if stryker.exists() and stryker.stat().st_mtime >= since:
+        try:
+            data = json.loads(stryker.read_text(encoding="utf-8"))
+            counts: dict[str, int] = {}
+            for f in (data.get("files") or {}).values():
+                for m in f.get("mutants") or []:
+                    counts[m.get("status", "?")] = counts.get(m.get("status", "?"), 0) + 1
+            detected = counts.get("Killed", 0) + counts.get("Timeout", 0)
+            valid = detected + counts.get("Survived", 0) + counts.get("NoCoverage", 0)
+            return {"tool": "stryker", "score": round(100 * detected / valid, 1) if valid else None,
+                    "killed": detected, "survived": counts.get("Survived", 0),
+                    "no_coverage": counts.get("NoCoverage", 0), "total": valid, "report": "reports/mutation/mutation.json"}
+        except (ValueError, OSError, AttributeError):
+            return {"tool": "stryker", "score": None, "error": "mutation.json ilegible"}
+    mutmut = root / "mutants" / "mutmut-cicd-stats.json"
+    if mutmut.exists() and mutmut.stat().st_mtime >= since:
+        try:
+            s = json.loads(mutmut.read_text(encoding="utf-8"))
+            detected = int(s.get("killed", 0)) + int(s.get("timeout", 0))
+            valid = detected + sum(int(s.get(k, 0)) for k in ("survived", "no_tests", "suspicious"))
+            return {"tool": "mutmut", "score": round(100 * detected / valid, 1) if valid else None,
+                    "killed": detected, "survived": int(s.get("survived", 0)), "no_coverage": int(s.get("no_tests", 0)),
+                    "total": valid, "report": "mutants/mutmut-cicd-stats.json"}
+        except (ValueError, OSError, TypeError):
+            return {"tool": "mutmut", "score": None, "error": "mutmut-cicd-stats.json ilegible"}
+    return None
+
+
+# ------------------------------------------------------------------ Lighthouse (VISUAL_QA)
+def chromium_path(visual_dir: Path) -> str | None:
+    """Playwright's bundled Chromium, so Lighthouse needs no separate Chrome install."""
+    try:
+        p = subprocess.run(["node", "-e", "process.stdout.write(require('playwright').chromium.executablePath())"],
+                           cwd=visual_dir, capture_output=True, text=True, timeout=60)
+        path = p.stdout.strip()
+        return path if p.returncode == 0 and path and Path(path).exists() else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def lighthouse_run(url: str, out_json: Path, desktop: bool, chrome: str | None, timeout: int = 240) -> dict:
+    cmd = ["npx", "-y", f"lighthouse@{LIGHTHOUSE_PIN}", url, "--output=json", f"--output-path={out_json}", "--quiet",
+           "--only-categories=" + ",".join(LIGHTHOUSE_CATEGORIES),
+           "--chrome-flags=--headless=new --no-sandbox --disable-gpu"]
+    if desktop:
+        cmd.append("--preset=desktop")
+    env = {**os.environ, **({"CHROME_PATH": chrome} if chrome else {})}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           env=env, shell=os.name == "nt")  # npx is a .cmd shim on Windows
+    except subprocess.TimeoutExpired:
+        return {"error": f"lighthouse timeout {timeout}s"}
+    if not out_json.exists():
+        lines = [ln.strip() for ln in (p.stderr or p.stdout or "").splitlines() if ln.strip() and not ln.strip().startswith("at ")]
+        err = next((ln for ln in lines if "error" in ln.lower()), lines[-1] if lines else "sin salida")
+        return {"error": redact(err)[:300]}
+    try:
+        report = json.loads(out_json.read_text(encoding="utf-8"))
+    except ValueError:
+        return {"error": "reporte lighthouse ilegible"}
+    scores = {c: (report.get("categories", {}).get(c) or {}).get("score") for c in LIGHTHOUSE_CATEGORIES}
+    err = (report.get("runtimeError") or {}).get("message")
+    return {"scores": scores, **({"error": err} if err else {})}
+
+
+def lighthouse_failures(scores: dict, minimums: dict | None = None) -> list[str]:
+    mins = {**LIGHTHOUSE_MIN, **(minimums or {})}
+    return [f"{c} {scores.get(c)} < {mins[c]}" for c in LIGHTHOUSE_CATEGORIES
+            if c in mins and (scores.get(c) is None or scores[c] < mins[c])]

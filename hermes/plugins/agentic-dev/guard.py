@@ -105,15 +105,13 @@ HARD_DENY: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, 
                     r"Remove-Item\b[^\n;|]*(^|[\s/\\'\"])\.git(/|\\)?(['\"\s]|$))"),
 ]]
 
-_RM_TARGETS = re.compile(r"\b(?:rm\s+-[a-z]*r[a-z]*|Remove-Item\b[^\n;|]*?-Recurse|rmdir\s+/s|rd\s+/s)\s+(.+)", re.I)
+# only the delete command's own arguments: up to the next separator, never the rest of a `cmd1; cmd2 && cmd3` chain
+_RM_TARGETS = re.compile(r"\b(?:rm\s+-[a-z]*r[a-z]*|Remove-Item\b[^\n;|]*?-Recurse|rmdir\s+/s|rd\s+/s)\s+([^\n;&|]+)", re.I)
 
 
 def _deletes_repo_root(cmd: str) -> Optional[str]:
     """True when a recursive delete targets a directory that is (or contains at top level) a git repo."""
-    m = _RM_TARGETS.search(cmd)
-    if not m:
-        return None
-    for raw in re.split(r"[\s;&|]+", m.group(1)):
+    for raw in (t for m in _RM_TARGETS.finditer(cmd) for t in re.split(r"\s+", m.group(1))):
         t = raw.strip("'\"")
         if not t or t.startswith("-"):
             continue

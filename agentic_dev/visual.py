@@ -10,6 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from . import quality
 from .util import redact
 
 ANSI = re.compile(r"\[[0-9;]*[A-Za-z]")
@@ -35,7 +36,8 @@ def _kill_tree(p: subprocess.Popen) -> None:
 
 def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
             dev_command: str | None = None, start: bool = False, ready_timeout: int = 120, full: bool = False,
-            selector: str | None = None, a11y: str = "report") -> dict:
+            selector: str | None = None, a11y: str = "report", lighthouse: str = "off",
+            lighthouse_min: dict | None = None) -> dict:
     server = None
     log_path = out_dir / f"{label}-devserver.log"
     info: dict = {"label": label, "started_server": False}
@@ -77,10 +79,43 @@ def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[
             summary = json.loads(p.stdout.strip().splitlines()[-1])
         except Exception:
             summary = {"ok": False, "error": redact((p.stdout + p.stderr)[-1500:])}
+        if lighthouse in ("report", "strict") and summary.get("pages"):
+            _lighthouse(url, out_dir, label, summary, lighthouse, lighthouse_min)
         return {**info, "url": url, **summary}
     finally:
         if server:
             _kill_tree(server)
+
+
+def _lighthouse(url: str, out_dir: Path, label: str, summary: dict, mode: str, minimums: dict | None) -> None:
+    """Lighthouse once per (path, form factor) while the app is still up; scores go on each page of the summary."""
+    chrome = quality.chromium_path(VISUAL_DIR)
+    done: dict[tuple[str, bool], dict] = {}
+    for pg in summary["pages"]:
+        desktop = pg.get("vp") == "desktop"
+        key = (pg["path"], desktop)
+        if key not in done:
+            slug = re.sub(r"[^\w-]+", "_", pg["path"].strip("/")) or "root"
+            out_json = out_dir / f"{label}-lighthouse-{'desktop' if desktop else 'mobile'}-{slug}.json"
+            done[key] = quality.lighthouse_run(url.rstrip("/") + pg["path"], out_json, desktop, chrome)
+        lh = done[key]
+        pg["lighthouse"] = lh
+        if mode == "strict":
+            fails = [lh["error"]] if lh.get("error") else quality.lighthouse_failures(lh.get("scores") or {}, minimums)
+            if fails:
+                pg["ok"] = False
+                pg["lighthouseFail"] = fails
+                summary["ok"] = False
+
+
+def _lh_cell(pg: dict) -> str:
+    lh = pg.get("lighthouse")
+    if not lh:
+        return "-"
+    if lh.get("error") and not lh.get("scores"):
+        return "ERROR"
+    sc = lh.get("scores") or {}
+    return "/".join("-" if sc.get(c) is None else str(round(sc[c] * 100)) for c in quality.LIGHTHOUSE_CATEGORIES)
 
 
 def visual_markdown(results: list[dict]) -> str:
@@ -90,15 +125,25 @@ def visual_markdown(results: list[dict]) -> str:
         if r.get("error"):
             lines += [f"Error: {r['error']}", ""]
         if r.get("pages"):
-            lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | A11y graves/total | Screenshot |",
-                      "|---|---|---|---|---|---|---|---|---|"]
+            lh = any(pg.get("lighthouse") for pg in r["pages"])
+            lines += ["| Viewport | Ruta | OK | Console err | Page err | HTTP err | Overflow H | A11y graves/total | "
+                      + ("Lighthouse P/A/BP/SEO | " if lh else "") + "Screenshot |",
+                      "|---|---|---|---|---|---|---|---|" + ("---|" if lh else "") + "---|"]
             for pg in r["pages"]:
                 a11y_cell = ("ERROR axe" if pg.get("a11yError")
                              else str(pg.get("a11ySerious", "-")) + "/" + str(pg.get("a11yTotal", "-")))
+                lh_cell = f"{_lh_cell(pg)} | " if lh else ""
                 lines.append(f"| {pg['vp']} | {pg['path']} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
-                             f"{pg['httpErrors']} | {pg['overflow']} | {a11y_cell} | "
+                             f"{pg['httpErrors']} | {pg['overflow']} | {a11y_cell} | {lh_cell}"
                              f"{pg.get('shot') or pg.get('navErr')} |")
             lines.append("")
+            for pg in r["pages"]:
+                if pg.get("lighthouseFail"):
+                    lines.append(f"- Lighthouse {pg['vp']} {pg['path']}: {'; '.join(pg['lighthouseFail'])}")
+            if any(pg.get("lighthouseFail") for pg in r["pages"]):
+                lines.append("")
     lines += ["Detalle completo (mensajes de consola, requests fallidas, violaciones axe-core WCAG 2.1 AA) en "
-              "`screenshots/*-visual-report.json`. A11y: `visual.a11y` = report (defecto) | strict (graves bloquean) | off.", ""]
+              "`screenshots/*-visual-report.json`. A11y: `visual.a11y` = report (defecto) | strict (graves bloquean) | off. "
+              "Lighthouse (`visual.lighthouse` = off por defecto | report | strict, umbrales en `visual.lighthouse_min`): "
+              "scores 0–100, reporte completo en `screenshots/*-lighthouse-*.json`.", ""]
     return "\n".join(lines)

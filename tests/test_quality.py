@@ -1,0 +1,235 @@
+"""V2.1 quality: ast-grep rules init, mutation gate on changed files, mutation score parsing, Lighthouse wiring,
+discovery of structural/mutation/Flutter e2e commands."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agentic_dev import discover, gates, quality, visual  # noqa: E402
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@t")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("r\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    return tmp_path
+
+
+# ------------------------------------------------------------------ ast-grep rules
+def test_rules_init_per_language_and_idempotent(tmp_path):
+    (tmp_path / "app.py").write_text("", encoding="utf-8")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "x.tsx").write_text("", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "dep.js").write_text("", encoding="utf-8")  # ignored dir: no javascript rules
+    acts = quality.rules_init(tmp_path)
+    assert "creado sgconfig.yml" in acts
+    assert sorted(p.name for p in (tmp_path / ".agent" / "rules").iterdir()) == ["python.yml", "tsx.yml"]
+    (tmp_path / ".agent" / "rules" / "python.yml").write_text("# mía\n", encoding="utf-8")
+    again = quality.rules_init(tmp_path)
+    assert "conservado .agent/rules/python.yml" in again and "creado sgconfig.yml" not in again
+    assert (tmp_path / ".agent" / "rules" / "python.yml").read_text(encoding="utf-8") == "# mía\n"
+
+
+def test_rules_init_warns_when_existing_sgconfig_lacks_agent_rules(tmp_path):
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
+    acts = quality.rules_init(tmp_path, langs=set())
+    assert any("agregarlo a mano" in a for a in acts)
+    assert (tmp_path / "sgconfig.yml").read_text(encoding="utf-8") == "ruleDirs:\n  - rules\n"
+
+
+def test_rule_bodies_have_unique_ids_and_language():
+    import re
+    ids = []
+    for _, (name, body) in quality._LANG_FILES.items():
+        text = body()
+        for doc in text.split("\n---\n"):
+            assert re.search(r"^language: \w+", doc, re.M) and re.search(r"^severity: (error|warning)", doc, re.M)
+            ids.append(re.search(r"^id: (\S+)", doc, re.M).group(1))
+    assert len(ids) == len(set(ids))
+
+
+def test_ast_grep_cmd_prefers_local_binary_and_never_sg(monkeypatch):
+    monkeypatch.setattr(quality, "which", lambda n: "/usr/bin/ast-grep" if n == "ast-grep" else None)
+    assert quality.ast_grep_cmd() == "ast-grep scan"
+    monkeypatch.setattr(quality, "which", lambda n: None)
+    assert quality.ast_grep_cmd() == f"npx -y -p @ast-grep/cli@{quality.AST_GREP_PIN} ast-grep scan"
+
+
+# ------------------------------------------------------------------ mutation: changed files + placeholders
+def test_changed_sources_excludes_tests_and_non_source(repo):
+    (repo / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")                # modified, uncommitted
+    (repo / "src" / "new.ts").write_text("export const y = 1\n", encoding="utf-8")  # untracked
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("", encoding="utf-8")
+    (repo / "src" / "b.test.ts").write_text("", encoding="utf-8")
+    (repo / "test.js").write_text("", encoding="utf-8")       # root-level test runner script
+    (repo / "src" / "testing.py").write_text("", encoding="utf-8")  # a module merely named like a test: source
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    assert sorted(quality.changed_sources(repo, "main")) == ["src/a.py", "src/new.ts", "src/testing.py"]
+
+
+def test_changed_sources_includes_committed_since_base(repo):
+    _git(repo, "checkout", "-q", "-b", "feat")
+    (repo / "src" / "c.py").write_text("c = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "c")
+    assert quality.changed_sources(repo, "main") == ["src/c.py"]
+    assert quality.changed_sources(repo, "no-such-ref") == []  # bad base: nothing, never an exception
+
+
+def test_expand_placeholders_quotes_paths():
+    files = ["src/a b.ts", "src/c.py"]
+    out = quality.expand_placeholders("x {files} | y --mutate {files_csv} | z {modules}", files)
+    q = (lambda s: f'"{s}"') if os.name == "nt" else (lambda s: f"'{s}'")
+    assert q("src/a b.ts") in out
+    assert "--mutate " + q("src/a b.ts,src/c.py") in out
+    assert out.endswith("c.*")  # src. prefix dropped: mutmut names modules from the package root
+
+
+def _gates_cfg(root: Path, cmds: dict, quality_cfg: dict | None = None) -> None:
+    (root / ".agent").mkdir(exist_ok=True)
+    cfg = {"commands": cmds, **({"quality": quality_cfg} if quality_cfg else {})}
+    (root / ".agent" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+
+def test_mutation_gate_skipped_without_changed_files(repo):
+    _gates_cfg(repo, {"mutation": "python -c \"print(1)\" {files}"})
+    res = gates.run_gates(repo, only=["mutation"], base="main")
+    assert res["gates"]["mutation"]["status"] == "skipped" and "sin archivos" in res["gates"]["mutation"]["reason"]
+    assert res["passed"]
+
+
+def test_mutation_gate_runs_on_changed_files_and_reads_stryker_score(repo):
+    (repo / "src" / "a.py").write_text("x = 3\n", encoding="utf-8")
+    script = repo.parent / f"fake_stryker_{repo.name}.py"  # outside the repo: it would count as a changed source
+    report = {"files": {"src/a.py": {"mutants": [{"status": "Killed"}, {"status": "Killed"}, {"status": "Survived"},
+                                                   {"status": "NoCoverage"}, {"status": "CompileError"}]}}}
+    script.write_text(
+        "import json, os, sys\n"
+        "assert sys.argv[1:] == ['src/a.py'], sys.argv\n"
+        "os.makedirs('reports/mutation', exist_ok=True)\n"
+        f"json.dump({report!r}, open('reports/mutation/mutation.json', 'w'))\n", encoding="utf-8")
+    _gates_cfg(repo, {"mutation": f'"{sys.executable}" "{script}" {{files}}'})
+    res = gates.run_gates(repo, only=["mutation"], base="main")
+    g = res["gates"]["mutation"]
+    assert g["status"] == "passed", g
+    assert g["mutation"]["tool"] == "stryker" and g["mutation"]["score"] == 50.0 and g["mutation"]["total"] == 4
+    assert "Mutation score (stryker)" in gates.gates_markdown(res)
+
+
+def test_mutation_strict_fails_below_threshold_and_without_report(repo):
+    (repo / "src" / "a.py").write_text("x = 4\n", encoding="utf-8")
+    (repo / "mutants").mkdir()
+    stats = repo / "mutants" / "mutmut-cicd-stats.json"
+    write = f'"{sys.executable}" -c "import json; json.dump({{\'killed\': 3, \'survived\': 7}}, open(\'mutants/mutmut-cicd-stats.json\', \'w\'))"'
+    _gates_cfg(repo, {"mutation": write + " {files}"}, {"mutation": "strict", "mutation_min_score": 60})
+    g = gates.run_gates(repo, only=["mutation"], base="main")["gates"]["mutation"]
+    assert g["status"] == "failed" and g["mutation"]["score"] == 30.0 and "30.0 < 60" in g["reason"]
+    stats.unlink()
+    _gates_cfg(repo, {"mutation": f'"{sys.executable}" -c "pass" {{files}}'}, {"mutation": "strict"})
+    g = gates.run_gates(repo, only=["mutation"], base="main")["gates"]["mutation"]
+    assert g["status"] == "failed" and "no se encontró" in g["reason"]
+
+
+def test_mutation_score_ignores_stale_reports(tmp_path):
+    p = tmp_path / "reports" / "mutation"
+    p.mkdir(parents=True)
+    (p / "mutation.json").write_text(json.dumps({"files": {}}), encoding="utf-8")
+    assert quality.mutation_score(tmp_path, since=time.time() + 60) is None
+    assert quality.mutation_score(tmp_path)["score"] is None  # no valid mutants: no score, no division by zero
+
+
+def test_modules_placeholder_skips_when_no_python_changed(repo):
+    (repo / "src" / "only.ts").write_text("export {}\n", encoding="utf-8")
+    _gates_cfg(repo, {"mutation": "mutmut run {modules}"})
+    assert gates.run_gates(repo, only=["mutation"], base="main")["gates"]["mutation"]["status"] == "skipped"
+
+
+def test_gate_order_has_structural_and_mutation():
+    assert gates.GATE_ORDER.index("structural") < gates.GATE_ORDER.index("test") < gates.GATE_ORDER.index("mutation")
+
+
+# ------------------------------------------------------------------ discovery
+def test_discovery_structural_and_stryker(tmp_path):
+    (tmp_path / "sgconfig.yml").write_text(quality.SGCONFIG, encoding="utf-8")
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"},
+                                                       "devDependencies": {"@stryker-mutator/core": "^10"}}), encoding="utf-8")
+    cmds = discover.discover(tmp_path)["commands"]
+    assert cmds["structural"].endswith("scan")
+    assert cmds["mutation"] == "npx stryker run --mutate {files_csv} --reporters json,clear-text"
+
+
+def test_discovery_stryker_config_without_dependency_is_pinned(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {}}), encoding="utf-8")
+    (tmp_path / "stryker.config.mjs").write_text("export default {}", encoding="utf-8")
+    assert f"@stryker-mutator/core@{quality.STRYKER_PIN}" in discover.discover(tmp_path)["commands"]["mutation"]
+
+
+def test_discovery_mutmut(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="x"\n\n[tool.mutmut]\npaths_to_mutate=["src/"]\n', encoding="utf-8")
+    assert discover.discover(tmp_path)["commands"]["mutation"] == "mutmut run {modules} && mutmut export-cicd-stats"
+
+
+@pytest.mark.parametrize("setup,expected", [
+    (lambda r: (r / "pubspec.yaml").write_text("name: a\ndev_dependencies:\n  patrol: ^3.0.0\nflutter:\n", encoding="utf-8"),
+     "patrol test"),
+    (lambda r: ((r / "pubspec.yaml").write_text("name: a\nflutter:\n", encoding="utf-8"), (r / ".maestro").mkdir()),
+     "maestro test .maestro"),
+    (lambda r: ((r / "pubspec.yaml").write_text("name: a\nflutter:\n", encoding="utf-8"), (r / "integration_test").mkdir()),
+     "flutter test integration_test"),
+])
+def test_discovery_flutter_e2e(tmp_path, setup, expected):
+    setup(tmp_path)
+    assert discover.discover(tmp_path)["commands"]["e2e"] == expected
+
+
+# ------------------------------------------------------------------ Lighthouse
+def test_lighthouse_failures_thresholds():
+    ok = {"performance": 0.9, "accessibility": 0.95, "best-practices": 0.9, "seo": 0.9}
+    assert quality.lighthouse_failures(ok) == []
+    bad = {**ok, "accessibility": 0.7, "seo": None}
+    assert quality.lighthouse_failures(bad) == ["accessibility 0.7 < 0.9", "seo None < 0.8"]
+    assert quality.lighthouse_failures({**ok, "performance": 0.3}, {"performance": 0.2}) == []
+
+
+def test_visual_lighthouse_strict_marks_pages_and_dedupes(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(url, out_json, desktop, chrome, timeout=240):
+        calls.append((url, desktop))
+        return {"scores": {"performance": 0.4 if desktop else 0.9, "accessibility": 1, "best-practices": 1, "seo": 1}}
+    monkeypatch.setattr(quality, "lighthouse_run", fake_run)
+    monkeypatch.setattr(quality, "chromium_path", lambda d: None)
+    summary = {"ok": True, "pages": [{"vp": "desktop", "path": "/", "ok": True}, {"vp": "mobile", "path": "/", "ok": True},
+                                     {"vp": "tablet", "path": "/", "ok": True}]}
+    visual._lighthouse("http://x:1/", tmp_path, "after", summary, "strict", None)
+    assert calls == [("http://x:1/", True), ("http://x:1/", False)]  # tablet reuses the mobile run
+    assert summary["ok"] is False and summary["pages"][0]["lighthouseFail"] == ["performance 0.4 < 0.5"]
+    assert summary["pages"][1]["ok"] is True
+    md = visual.visual_markdown([{"label": "after", "ok": False, "url": "u", "pages": [
+        {**summary["pages"][0], "consoleErrors": 0, "pageErrors": 0, "httpErrors": 0, "overflow": False, "shot": "a.png"}]}])
+    assert "Lighthouse P/A/BP/SEO" in md and "| 40/100/100/100 |" in md and "performance 0.4 < 0.5" in md
+
+
+def test_visual_markdown_without_lighthouse_keeps_columns():
+    md = visual.visual_markdown([{"label": "after", "ok": True, "url": "u", "pages": [
+        {"vp": "desktop", "path": "/", "ok": True, "consoleErrors": 0, "pageErrors": 0, "httpErrors": 0,
+         "overflow": False, "shot": "a.png", "a11ySerious": 0, "a11yTotal": 0}]}])
+    assert "Lighthouse P/A/BP/SEO" not in md and "| 0/0 | a.png |" in md

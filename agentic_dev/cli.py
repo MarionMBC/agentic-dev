@@ -11,7 +11,8 @@ from pathlib import Path
 from . import __version__
 import re
 
-from . import artifacts, claude_worker, gates, knowledge, panel, scaffold, security, skills_select, taskstate, visual, youtrack
+from . import (artifacts, claude_worker, gates, knowledge, panel, quality, scaffold, security, skills_select, taskstate,
+               visual, youtrack)
 from .discover import discover
 from .dockerize import plan_docker
 from .hermes_setup import doctor, install_global, set_autonomy, trust_project
@@ -446,7 +447,11 @@ def _read_text_lenient(p: Path) -> str:
 def cmd_gates(a) -> int:
     root = find_root()
     only = a.only.split(",") if a.only else None
-    res = gates.run_gates(root, only=only, timeout=a.timeout)
+    base = a.base
+    if not base and a.task:
+        st = taskstate.load(root, a.task)
+        base = st.get("branch_base") or st.get("git_base")
+    res = gates.run_gates(root, only=only, timeout=a.timeout, base=base or _integration_branch(root))
     md = gates.gates_markdown(res)
     td = _task_dir(root, a.task)
     if td:
@@ -616,6 +621,20 @@ def cmd_panel(a) -> int:
     return 0
 
 
+def cmd_rules(a) -> int:
+    root = find_root()
+    for line in quality.rules_init(root):
+        print("·", line)
+    cfg_p = root / ".agent" / "config.json"
+    cfg = gates.load_config(root)
+    if (root / "sgconfig.yml").exists() and not (cfg.get("commands") or {}).get("structural"):
+        cfg.setdefault("commands", {})["structural"] = quality.ast_grep_cmd()
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        cfg_p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"· gate structural activado: `{cfg['commands']['structural']}`")
+    return 0
+
+
 def cmd_visual(a) -> int:
     root = find_root()
     vcfg = gates.load_config(root).get("visual", {})
@@ -626,7 +645,8 @@ def cmd_visual(a) -> int:
                        a.paths.split(",") if a.paths else vcfg.get("paths", ["/"]),
                        a.viewports.split(",") if a.viewports else vcfg.get("viewports", ["desktop", "mobile"]),
                        dev_command=vcfg.get("dev_command"), start=a.start, full=a.full, selector=a.selector,
-                       a11y=a.a11y or vcfg.get("a11y", "report"))
+                       a11y=a.a11y or vcfg.get("a11y", "report"),
+                       lighthouse=a.lighthouse or vcfg.get("lighthouse", "off"), lighthouse_min=vcfg.get("lighthouse_min"))
     if td:
         results_p = td / "visual.json"
         results = json.loads(results_p.read_text(encoding="utf-8")) if results_p.exists() else []
@@ -899,7 +919,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sp.add_parser("gates", help="build/lint/typecheck/test del proyecto")
     p.add_argument("--task")
-    p.add_argument("--only", help="csv: build,lint,typecheck,format_check,test,e2e")
+    p.add_argument("--only", help="csv: " + ",".join(gates.GATE_ORDER))
+    p.add_argument("--base", help="ref base para {files} de mutation (defecto: base de la tarea o integration_branch)")
     p.add_argument("--timeout", type=int, default=1200)
     p.set_defaults(fn=cmd_gates)
 
@@ -923,7 +944,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--full", action="store_true")
     p.add_argument("--selector")
     p.add_argument("--a11y", choices=["report", "strict", "off"], help="axe-core WCAG 2.1 AA (defecto: visual.a11y o report)")
+    p.add_argument("--lighthouse", choices=["report", "strict", "off"],
+                   help="scores Lighthouse performance/a11y/best-practices/SEO (defecto: visual.lighthouse u off)")
     p.set_defaults(fn=cmd_visual)
+
+    p = sp.add_parser("rules", help="reglas estructurales ast-grep (gate structural)")
+    rsp = p.add_subparsers(dest="action", required=True)
+    rsp.add_parser("init", help="crear sgconfig.yml + .agent/rules/<lenguaje>.yml y activar el gate structural")
+    p.set_defaults(fn=cmd_rules)
 
     p = sp.add_parser("artifact", help="generar report.md de la tarea")
     asp = p.add_subparsers(dest="action", required=True)

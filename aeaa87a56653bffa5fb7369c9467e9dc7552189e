@@ -1,0 +1,3 @@
+Ledger TASK-006: rama agentic/TASK-006-plugin @ f1b223a · main antes del merge: ad1b32c
+revertir: git revert -m 1 aeaa87a · re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/RLA7Wtz4Q7MnFKi1VBwe1F

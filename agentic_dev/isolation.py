@@ -714,7 +714,9 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             try:
                 (work / ".keep").write_text("sandbox-tree", encoding="utf-8")
             except OSError:
-                pass
+                msg = f"no se pudo marcar {work} para conservarla: se borra en 24 h, rescatarla ya"
+                print(f"ALERTA sandbox: {msg}", file=sys.stderr)
+                alerts.append(msg)
             return alerts
         _remove(work)
         return alerts

@@ -558,8 +558,11 @@ def test_session_ancestors_are_refused_and_children_born_later_die(repo):
     p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         start = cleanup._proc_start(p.pid)
-        assert p.pid in cleanup._descendants(os.getpid(), cleanup._proc_start(os.getpid()))
-        assert p.pid not in cleanup._descendants(os.getpid(), str(int(start) + 10 ** 9))  # born "before": a stranger
+        kids = [k for k, _ in cleanup._descendants(os.getpid(), cleanup._proc_start(os.getpid()))]
+        assert p.pid in kids
+        if start.isdigit():  # numeric start times (Windows, Linux): one born "before" its parent is a stranger
+            assert p.pid not in [k for k, _ in cleanup._descendants(os.getpid(), str(int(start) + 10 ** 12))]
+        assert cleanup._terminate(p.pid, "otro-arranque") is None and p.poll() is None  # another process: untouched
     finally:
         p.kill()
 
@@ -592,3 +595,24 @@ def test_windows_temp_root_is_the_users_own(monkeypatch):
     monkeypatch.setenv("HOME", "/somewhere/else")
     roots = [str(x).lower() for x in cleanup._system_temp_roots()]
     assert not any("windows" in r for r in roots) and not any("somewhere" in r for r in roots)
+
+
+def test_unreadable_last_or_top_dir_refuses(tmp_path, monkeypatch):
+    d = tmp_path / "x"
+    d.mkdir()
+
+    def walk(top, followlinks=False, onerror=None):
+        onerror(PermissionError(13, "denied", str(top)))
+        return iter(())
+    monkeypatch.setattr(cleanup.os, "walk", walk)
+    assert "no se pueden leer" in cleanup._has_git(d)
+
+
+def test_malformed_entries_never_stop_the_save(repo, monkeypatch):
+    tid = _task(repo)
+    st = taskstate.load(repo, tid)
+    st["temp_envs"] = [{"ref": "x"}, {"kind": "process", "ref": 12}, {"kind": "dir", "ref": "C:/nope-gone"}]
+    taskstate.save(repo, st)
+    lines = cleanup.clean_task(repo, tid)
+    assert len(lines) == 3 and lines[0].startswith("✗")
+    assert taskstate.load(repo, tid)["temp_envs"][0]["error"]

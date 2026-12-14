@@ -101,6 +101,8 @@ def _has_git(r: Path) -> str | None:
         n += len(dirnames) + len(filenames)
         if n > _WALK_LIMIT:
             return "demasiado grande para verificar que no contenga un repositorio"
+    if unreadable:  # the last dir walked (or the top one) could not be read: no further iteration reports it
+        return f"hay subcarpetas que no se pueden leer ({unreadable[0]}): no se puede verificar"
     return None
 
 
@@ -270,24 +272,66 @@ def _start_key(start: str | None) -> int | None:
     return int(start) if start and start.isdigit() else None
 
 
-def _descendants(pid: int, start: str) -> list[int]:
-    """Children, grandchildren…, deepest first, born after `pid` (a reused PPID does not make a stranger a child)."""
+def _descendants(pid: int, start: str) -> list[tuple[int, str | None]]:
+    """(pid, start time) of children, grandchildren…, deepest first, each born after its own parent (a reused PPID
+    does not make a stranger a child)."""
     table = _process_table()
-    base = _start_key(start)
-    out, frontier = [], [pid]
+    out: list[tuple[int, str | None]] = []
+    seen, frontier = {pid}, [(pid, start)]
     while frontier:
         nxt = []
-        for parent in frontier:
+        for parent, pstart in frontier:
+            base = _start_key(pstart)
             for child, ppid in table.items():
-                if ppid != parent or child == parent or child in out:
+                if ppid != parent or child in seen:
                     continue
-                born = _start_key(_proc_start(child))
+                cstart = _proc_start(child)
+                born = _start_key(cstart)
                 if base is not None and (born is None or born < base):
                     continue
-                out.append(child)
-                nxt.append(child)
+                seen.add(child)
+                out.append((child, cstart))
+                nxt.append((child, cstart))
         frontier = nxt
     return out[::-1]
+
+
+def _terminate(pid: int, start: str | None) -> str | None:
+    """Terminate `pid` only if it is still the process born at `start` (None = done or gone). On Windows the check
+    and the kill go through one handle: the PID cannot be reused in between."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1001, False, pid)  # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None  # gone, or not ours to touch
+        try:
+            t = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+                return None
+            if start is not None and str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime) != start:
+                return None  # another process now
+            if not k32.TerminateProcess(h, 1):
+                err = ctypes.get_last_error()
+                return None if err in (5,) else f"TerminateProcess falló ({err})"
+            return None
+        finally:
+            k32.CloseHandle(h)
+    if start is not None and _proc_start(pid) != start:
+        return None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    except OSError as e:
+        return str(e)
+    return None
 
 
 def _stdout(args: list[str], timeout: int = 60) -> tuple[int, str]:
@@ -419,16 +463,27 @@ def teardown(root: Path, kind: str, ref: str, identity: str | None = None) -> st
     if kind == "process":  # the whole tree: `npm run dev` leaves its node child otherwise
         pid = int(ref)
         mine = _ancestors(os.getpid())
-        for target in [*_descendants(pid, identity), pid]:
-            if target in mine:
-                continue
+        group = None
+        if os.name != "nt":
+            try:  # a group leader: its group also reaches children reparented to init (double fork, dead middle)
+                group = pid if os.getpgid(pid) == pid and pid != os.getpgid(0) else None
+            except OSError:
+                group = None
+        kids = _descendants(pid, identity)
+        for target, tstart in kids:
+            if target not in mine:
+                _terminate(target, tstart)
+        err = _terminate(pid, identity)
+        if err:
+            return err
+        for target, tstart in _descendants(pid, identity):  # a supervisor may have respawned one meanwhile
+            if target not in mine:
+                _terminate(target, tstart)
+        if group is not None:
             try:
-                os.kill(target, signal.SIGTERM)  # TerminateProcess on Windows
-            except (ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGTERM)
+            except OSError:
                 pass
-            except OSError as e:
-                if getattr(e, "winerror", None) not in (5, 87) and target == pid:  # denied / no such process
-                    return str(e)
         for _ in range(25):  # confirm it is gone, not just signalled
             if _proc_start(pid) != identity:
                 return None
@@ -465,12 +520,12 @@ def clean_task(root: Path, task_id: str, include_keep: bool = False) -> list[str
         if e.get("cleaned_at") or (e.get("keep") and not include_keep):
             continue
         try:
-            err = teardown(root, e["kind"], e["ref"], e.get("identity"))
-        except (OSError, ValueError) as ex:  # a malformed entry never stops the rest from being saved
+            err = teardown(root, str(e["kind"]), str(e["ref"]), e.get("identity"))
+        except Exception as ex:  # noqa: BLE001 — a malformed entry never stops the rest from being saved
             err = f"{type(ex).__name__}: {ex}"
         if err:
             e["error"] = err
-            lines.append(f"✗ {e['kind']} {e['ref']}: {err}")
+            lines.append(f"✗ {e.get('kind')} {e.get('ref')}: {err}")
         else:
             e["cleaned_at"] = now_iso()
             e.pop("error", None)

@@ -127,7 +127,9 @@ def test_autonomy_ignores_marker_inside_tool_results(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("prompt,flow,cli", [("/agentic-dev arregla X", "v2", "agentic-dev task advance"),
-                                             ("/agentic-dev-v1 arregla X", "v1", "agentic-dev-v1 task advance")])
+                                             ("/agentic-dev-v1 arregla X", "v1", "agentic-dev-v1 task advance"),
+                                             ("/agentic-dev:agentic-dev arregla X", "v2", "agentic-dev task advance"),
+                                             ("/agentic-dev:agentic-dev-v1 X", "v1", "agentic-dev-v1 task advance")])
 def test_autonomy_flows(tmp_path, monkeypatch, prompt, flow, cli):
     mod = _load_autonomy()
     out = json.loads(_run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "b", "prompt": prompt}))
@@ -137,10 +139,17 @@ def test_autonomy_flows(tmp_path, monkeypatch, prompt, flow, cli):
     assert info["flow"] == flow and info["since"]
 
 
-def test_autonomy_from_user_command_in_transcript(tmp_path, monkeypatch):
+def test_autonomy_ignores_lookalike_commands(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    for prompt in ("/agentic-devx hola", "/agentic-dev-v10 x", "/otro:agentic-dev x", "di /agentic-dev"):
+        assert mod._invoked(prompt) is None, prompt
+
+
+@pytest.mark.parametrize("cmd", ["/agentic-dev", "/agentic-dev:agentic-dev"])
+def test_autonomy_from_user_command_in_transcript(tmp_path, monkeypatch, cmd):
     mod = _load_autonomy()
     tp = tmp_path / "t.jsonl"
-    ev = {"type": "user", "message": {"role": "user", "content": "<command-name>/agentic-dev</command-name> x"}}
+    ev = {"type": "user", "message": {"role": "user", "content": f"<command-name>{cmd}</command-name> x"}}
     tp.write_text(json.dumps(ev) + "\n", encoding="utf-8")
     out = _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "c", "prompt": "sigue", "transcript_path": str(tp)})
     assert "MODO AUTÓNOMO agentic-dev V2" in out

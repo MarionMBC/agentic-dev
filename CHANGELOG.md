@@ -7,12 +7,17 @@
   `/plugin install agentic-dev --marketplace MarionMBC/agentic-dev`. `claude plugin validate` pasa, y un test lo
   comprueba cuando está el CLI de Claude.
 - Evals con `claude plugin eval` (`claude/evals/`): orden de fases del pipeline y delegación al
-  `agentic-dev:agentic-reviewer`. Con haiku, una corrida por caso y ablación: con plugin 2/2, sin plugin 0/2, $0.15.
+  `agentic-dev:agentic-reviewer`. Con haiku, una corrida por caso y ablación: con plugin 1/2, sin plugin 0/2 ($0.15).
+  `pipeline-phases` pasó en una corrida aparte: con 1 corrida la señal es inestable, así que conviene `--runs 3`.
 - Comandos, agentes y el hook de autonomía ya no tienen rutas de una máquina: usan `agentic-dev where [--skill rol]`,
   `AGENTIC_DEV_ROOT` y `AGENTIC_DEV_V1_ROOT`. Un test impide que vuelvan a aparecer.
 - `cc-hook autonomy`: corre el hook de autonomía con el intérprete del CLI. En el plugin, un fallo (CLI viejo o
   ausente) nunca bloquea el prompt: antes, un error de argparse salía con código 2 y Claude Code descartaba el prompt.
-- `install-claude` detecta el plugin habilitado y no duplica comandos ni hooks.
+- `install-claude` detecta el plugin habilitado e instalado para el usuario. En ese perfil quita los hooks clásicos de
+  agentic-dev (deja intactos los del usuario) y aparta las copias de comandos y agentes como `*.pre-plugin.bak`:
+  si quedaran, tapan el `/agentic-dev` del plugin y cada hook se dispara dos veces. Si el plugin está habilitado pero
+  no instalado, avisa y mantiene la instalación clásica.
+- El hook de autonomía reconoce también la forma namespaced `/agentic-dev:agentic-dev`.
 - `install-claude --mcp playwright,context7,firebase`: agrega MCP con versión fijada en cada perfil, sin reemplazar
   los existentes.
 - Los shims de V1 pasan de `claude/bin/` a `bin/` (claude.ai rechaza plugins con `bin/`) y son portables

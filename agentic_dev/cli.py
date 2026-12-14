@@ -819,12 +819,18 @@ def cmd_install_claude(a) -> int:
         except ValueError as e:
             print(e)
             return 2
+    mcp = [n.strip() for n in (a.mcp or "").split(",") if n.strip()]
+    bad = [n for n in mcp if n not in claude_setup.MCP_SERVERS]
+    if a.mcp is not None and (bad or not mcp):  # validate before touching any profile
+        print(f"MCP desconocido: {', '.join(bad) or '(vacío)'} (opciones: {', '.join(claude_setup.MCP_SERVERS)})")
+        return 2
     lines = claude_setup.install(check=a.check, otel=a.otel)
-    if a.mcp:
-        lines = [x for x in lines if x != "todo al día"] + claude_setup.install_mcp(
-            [n.strip() for n in a.mcp.split(",") if n.strip()], check=a.check) or ["todo al día"]
+    if mcp:
+        lines = [x for x in lines if x != "todo al día"] + claude_setup.install_mcp(mcp, check=a.check) or ["todo al día"]
     for line in lines:
         print(line)
+    if any("FALLÓ" in x for x in lines):
+        return 1
     return 1 if a.check and lines != ["todo al día"] else 0
 
 
@@ -865,7 +871,7 @@ def cmd_costs(a) -> int:
 def cmd_where(a) -> int:
     """Framework paths for commands/agents that must not hard-code a user's home (plugin installs)."""
     root = Path(__file__).resolve().parents[1]
-    if a.skill:
+    if a.skill is not None:
         name = a.skill if a.skill.startswith("agentic-") else f"agentic-{a.skill}"
         p = root / "hermes" / "skills" / "agentic-dev" / name / "SKILL.md"
         if not re.fullmatch(r"agentic-[a-z-]+", name) or not p.is_file():

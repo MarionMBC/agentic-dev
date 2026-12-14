@@ -85,20 +85,60 @@ def _profile(tmp_path: Path, settings: dict) -> Path:
     return prof
 
 
-def test_plugin_enabled_matches_any_marketplace():
-    assert claude_setup.plugin_enabled({"enabledPlugins": {"agentic-dev@agentic-dev": True}})
-    assert claude_setup.plugin_enabled({"enabledPlugins": {"agentic-dev@inline": True}})
-    assert not claude_setup.plugin_enabled({"enabledPlugins": {"agentic-dev@x": False, "agentic-devx@y": True}})
-    assert not claude_setup.plugin_enabled({})
+def _installed(prof: Path, key: str = "agentic-dev@agentic-dev", scope: str = "user") -> None:
+    (prof / "plugins").mkdir(parents=True, exist_ok=True)
+    (prof / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {key: [{"scope": scope, "installPath": "x"}]}}), encoding="utf-8")
 
 
-def test_install_skips_commands_and_hooks_when_the_plugin_is_enabled(tmp_path, monkeypatch):
-    prof = _profile(tmp_path, {"enabledPlugins": {"agentic-dev@agentic-dev": True}})
+def test_plugin_state_needs_enabled_and_installed_for_the_user(tmp_path):
+    on = {"enabledPlugins": {"agentic-dev@agentic-dev": True}}
+    prof = tmp_path / "p"
+    prof.mkdir()
+    assert claude_setup.plugin_state({}, prof) == "off"
+    assert claude_setup.plugin_state({"enabledPlugins": {"agentic-dev@x": False, "agentic-devx@y": True}}, prof) == "off"
+    assert claude_setup.plugin_state(on, prof) == "broken"  # enabled, never installed (marketplace removed)
+    _installed(prof, scope="project")
+    assert claude_setup.plugin_state(on, prof) == "broken"
+    _installed(prof)
+    assert claude_setup.plugin_state(on, prof) == "active"
+
+
+def _classic_profile(tmp_path: Path, monkeypatch, enabled: bool) -> Path:
+    prof = _profile(tmp_path, {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}})
     monkeypatch.setattr(claude_setup, "profiles", lambda: [prof])
     monkeypatch.setattr(claude_setup, "BIN_FILES", [])
+    claude_setup.install()  # classic install first, like the real profiles
+    if enabled:
+        s = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
+        s["enabledPlugins"] = {"agentic-dev@agentic-dev": True}
+        (prof / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        _installed(prof)
+    return prof
+
+
+def test_enabling_the_plugin_retires_the_classic_install(tmp_path, monkeypatch):
+    prof = _classic_profile(tmp_path, monkeypatch, enabled=True)
+    check = claude_setup.install(check=True)
+    assert any("duplicado con el plugin" in x for x in check) and any("pendiente" in x for x in check)
+    assert (prof / "commands" / "agentic-dev.md").is_file()  # --check changes nothing
     claude_setup.install()
     saved = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
-    assert "hooks" not in saved and not (prof / "commands").exists() and not (prof / "agents").exists()
+    cmds = [h["command"] for g in saved.get("hooks", {}).get("Stop", []) for h in g["hooks"]]
+    assert cmds == ["mine"] and set(saved["hooks"]) == {"Stop"} and saved["model"] == "opus"  # user's own kept
+    assert not (prof / "commands" / "agentic-dev.md").exists()
+    assert (prof / "commands" / "agentic-dev.md.pre-plugin.bak").is_file()  # moved aside, reversible
+    assert claude_setup.install() == ["todo al día"]  # idempotent
+
+
+def test_enabled_but_not_installed_plugin_keeps_the_classic_install(tmp_path, monkeypatch):
+    prof = _classic_profile(tmp_path, monkeypatch, enabled=False)
+    s = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
+    s["enabledPlugins"] = {"agentic-dev@agentic-dev": True}
+    (prof / "settings.json").write_text(json.dumps(s), encoding="utf-8")
+    lines = claude_setup.install()
+    assert any("no instalado" in x for x in lines) and (prof / "commands" / "agentic-dev.md").is_file()
+    assert "Stop" in json.loads((prof / "settings.json").read_text(encoding="utf-8"))["hooks"]
 
 
 def test_install_without_plugin_still_installs_everything(tmp_path, monkeypatch):
@@ -112,13 +152,14 @@ def test_install_without_plugin_still_installs_everything(tmp_path, monkeypatch)
 
 # ------------------------------------------------------------------ --mcp
 class _FakeClaude:
-    def __init__(self, existing: set[str], add_code: int = 0):
-        self.existing, self.add_code, self.calls = existing, add_code, []
+    def __init__(self, existing: set[str], add_code: int = 0, scope: str = "User config (available in all your projects)"):
+        self.existing, self.add_code, self.scope, self.calls = existing, add_code, scope, []
 
     def __call__(self, cmd, **kw):
         self.calls.append((cmd, kw.get("env", {}).get("CLAUDE_CONFIG_DIR")))
         if cmd[1:3] == ["mcp", "get"]:
-            return subprocess.CompletedProcess(cmd, 0 if cmd[3] in self.existing else 1, "", "")
+            found = cmd[3] in self.existing
+            return subprocess.CompletedProcess(cmd, 0 if found else 1, f"{cmd[3]}:\n  Scope: {self.scope}\n" if found else "", "")
         return subprocess.CompletedProcess(cmd, self.add_code, "", "boom" if self.add_code else "")
 
 
@@ -157,3 +198,32 @@ def test_install_mcp_check_unknown_and_failures(tmp_path, monkeypatch):
     assert "desconocido" in claude_setup.install_mcp([])[0]
     monkeypatch.setattr(claude_setup, "which", lambda name: None)
     assert "no está en el PATH" in claude_setup.install_mcp(["firebase"])[0]
+
+
+def test_install_mcp_adds_user_scope_even_if_a_project_server_shares_the_name(tmp_path, monkeypatch):
+    prof = tmp_path / ".claude-x"
+    prof.mkdir()
+    monkeypatch.setattr(claude_setup, "profiles", lambda: [prof])
+    monkeypatch.setattr(claude_setup, "which", lambda name: "claude")
+    fake = _FakeClaude(existing={"context7"}, scope="Project config (shared via .mcp.json)")
+    monkeypatch.setattr(claude_setup.subprocess, "run", fake)
+    assert claude_setup.install_mcp(["context7"]) == [f"{prof}: MCP context7 agregado"]
+
+
+def test_install_mcp_reports_a_hung_claude(tmp_path, monkeypatch):
+    prof = tmp_path / ".claude-x"
+    prof.mkdir()
+    monkeypatch.setattr(claude_setup, "profiles", lambda: [prof])
+    monkeypatch.setattr(claude_setup, "which", lambda name: "claude")
+
+    def hang(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 120)
+    monkeypatch.setattr(claude_setup.subprocess, "run", hang)
+    assert "no respondió" in claude_setup.install_mcp(["playwright"])[0]
+
+
+def test_cli_rejects_unknown_mcp_before_touching_profiles(monkeypatch, capsys):
+    monkeypatch.setattr(claude_setup, "install", lambda **k: pytest.fail("must validate first"))
+    assert cli.main(["install-claude", "--mcp", "playwright,nope"]) == 2
+    assert "nope" in capsys.readouterr().out
+    assert cli.main(["where", "--skill", ""]) == 1

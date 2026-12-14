@@ -107,8 +107,9 @@ El mismo `/agentic-dev`, los subagentes y los hooks vienen empaquetados como plu
 ```
 
 Dentro del plugin, los subagentes se llaman `agentic-dev:agentic-reviewer` y `agentic-dev:agentic-security-reviewer`.
-Con el plugin habilitado, `install-claude` ya no copia comandos ni hooks a ese perfil, porque si no se dispararían
-dos veces; solo instala los shims y el resto. Si el CLI es más viejo que el plugin, el hook de autonomía termina en 0
+Una vez habilitado e instalado el plugin, corre `agentic-dev install-claude`. En ese perfil quita los hooks clásicos
+de agentic-dev, deja los tuyos y aparta los comandos y agentes copiados como `*.pre-plugin.bak`. Así no tapan al
+plugin ni se disparan dos veces. `--check` muestra antes lo que va a hacer. Si el CLI es más viejo que el plugin, el hook de autonomía termina en 0
 y nunca bloquea el prompt. El guard y el Stop sí siguen bloqueando lo que corresponde.
 
 Evals del plugin, con `claude plugin eval` (ver `claude plugin eval --help`): `claude/evals/` (fases del pipeline y

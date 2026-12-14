@@ -14,12 +14,17 @@ V2 changes:
 import datetime
 import io
 import json
+import re
 import os
 import sys
 from pathlib import Path
 
-MARK_V2 = "<command-name>/agentic-dev</command-name>"
-MARK_V1 = "<command-name>/agentic-dev-v1</command-name>"
+# Installed as a plugin the command is also /agentic-dev:agentic-dev (the only form left if a classic copy shadows it).
+_CMD = r"/(?:agentic-dev:)?agentic-dev"
+MARK_V2 = re.compile(r"<command-name>" + _CMD + r"</command-name>")
+MARK_V1 = re.compile(r"<command-name>" + _CMD + r"-v1</command-name>")
+TYPED_V1 = re.compile(_CMD + r"-v1(?![\w-])")
+TYPED_V2 = re.compile(_CMD + r"(?:\s|$)")
 POLICY = Path.home() / ".agentic-dev" / "policy.json"
 FLAGS = Path.home() / ".agentic-dev" / "sessions"
 
@@ -58,7 +63,7 @@ COMMON = """MODO AUTÓNOMO agentic-dev {ver} ACTIVO en esta sesión (~/.agentic-
 
 V2_EXTRA = """
 - V2: un hook Stop no te deja cerrar con tareas tocadas en esta sesión fuera de DONE/BLOCKED o sin artifact publicado; un hook PreToolUse bloquea lo irreversible (no lo rodees).
-- V2: REVIEW y SECURITY con veredicto estructurado: subagente `agentic-reviewer` / `agentic-security-reviewer`, o `agentic-dev claude --verdict --label review --task T` (exit 3 = FAIL → `task fail`)."""
+- V2: REVIEW y SECURITY con veredicto estructurado: subagente `agentic-reviewer` / `agentic-security-reviewer` (como plugin: `agentic-dev:agentic-reviewer` / `agentic-dev:agentic-security-reviewer`), o `agentic-dev claude --verdict --label review --task T` (exit 3 = FAIL → `task fail`)."""
 
 V1_EXTRA = """
 - Flujo V1.0 congelado: todo comando `agentic-dev <sub>` de las skills se ejecuta como `agentic-dev-v1 <sub>`."""
@@ -76,9 +81,9 @@ def _invoked(text: str) -> str | None:
     if t.startswith(_NOT_TYPED):
         return None
     slash = t.startswith(("<command-message>", "<command-name>"))
-    if t.startswith("/agentic-dev-v1") or (slash and MARK_V1 in t):
+    if TYPED_V1.match(t) or (slash and MARK_V1.search(t)):
         return "v1"
-    if t == "/agentic-dev" or t.startswith(("/agentic-dev ", "/agentic-dev\n")) or (slash and MARK_V2 in t):
+    if TYPED_V2.match(t) or (slash and MARK_V2.search(t)):
         return "v2"
     return None
 

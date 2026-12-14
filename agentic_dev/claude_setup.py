@@ -223,9 +223,72 @@ MCP_SERVERS = {
 }
 
 
-def plugin_enabled(settings: dict) -> bool:
-    """The agentic-dev plugin (any marketplace) is enabled: it already brings commands, agents and hooks."""
-    return any(str(k).split("@", 1)[0] == PLUGIN_NAME and v for k, v in (settings.get("enabledPlugins") or {}).items())
+def _plugin_keys(d: dict) -> list[str]:
+    return [str(k) for k in (d or {}) if str(k).split("@", 1)[0] == PLUGIN_NAME]
+
+
+def plugin_state(settings: dict, profile: Path) -> str:
+    """"active" (enabled and installed for the user), "broken" (enabled but not installed: the profile would be left
+    without hooks/commands) or "off". Project/managed enablement is out of scope: those settings live elsewhere."""
+    enabled = [k for k in _plugin_keys(settings.get("enabledPlugins")) if settings["enabledPlugins"][k]]
+    if not enabled:
+        return "off"
+    try:
+        installed = json.loads((profile / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        installed = {}
+    plugins = installed.get("plugins") if isinstance(installed, dict) else None
+    for k in enabled:
+        entries = (plugins or {}).get(k) or []
+        if any(isinstance(e, dict) and e.get("scope", "user") == "user" for e in entries):
+            return "active"
+    return "broken"
+
+
+def plugin_enabled(settings: dict, profile: Path) -> bool:
+    return plugin_state(settings, profile) == "active"
+
+
+def unmerge_settings(settings: dict) -> list[str]:
+    """Remove the classic agentic-dev hooks (the plugin brings its own). Returns the changes made."""
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    changes = []
+    for event, needle in NEEDLES.items():
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        kept = []
+        for g in groups:
+            inner = g.get("hooks") if isinstance(g, dict) else None
+            if isinstance(inner, list):
+                rest = [h for h in inner if needle not in str((h or {}).get("command", ""))]
+                if len(rest) != len(inner):
+                    changes.append(f"hook clásico {event} quitado (lo trae el plugin)")
+                if not rest:
+                    continue
+                g = {**g, "hooks": rest}
+            kept.append(g)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event)
+    if not hooks:
+        settings.pop("hooks")
+    return changes
+
+
+def _retire_classic_files(profile: Path, check: bool) -> list[str]:
+    """Classic copies shadow the plugin's /agentic-dev: move them aside (reversible), never delete."""
+    lines = []
+    for dst_rel in FILES.values():
+        f = profile / dst_rel
+        if f.is_file():
+            if not check:
+                f.replace(f.with_name(f.name + ".pre-plugin.bak"))
+            lines.append(f"{profile}: {'duplicado con el plugin' if check else 'apartado (.pre-plugin.bak)'} {dst_rel}")
+    return lines
 
 
 def _claude_env(profile: Path) -> dict:
@@ -250,17 +313,22 @@ def install_mcp(names: list[str], check: bool = False) -> list[str]:
     for prof in profiles():
         env = _claude_env(prof)
         for name in names:
-            got = subprocess.run([claude, "mcp", "get", name], capture_output=True, text=True, env=env, timeout=60)
-            if got.returncode == 0:
-                continue  # already configured (by us or by hand): never replaced
-            if check:
-                lines.append(f"{prof}: falta MCP {name}")
+            try:  # cwd = profile: `mcp get` must not pick up a project/local server of the caller's repo
+                got = subprocess.run([claude, "mcp", "get", name], capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace", env=env, timeout=120, cwd=prof)
+                if got.returncode == 0 and re.search(r"Scope:\s*User", got.stdout, re.I):
+                    continue  # already configured for the user (by us or by hand): never replaced
+                if check:
+                    lines.append(f"{prof}: falta MCP {name}")
+                    continue
+                cmd = MCP_SERVERS[name]
+                if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
+                    cmd = ["cmd", "/c", *cmd]
+                r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", env=env, timeout=120, cwd=prof)
+            except subprocess.TimeoutExpired:
+                lines.append(f"{prof}: MCP {name} FALLÓ: claude mcp no respondió en 120 s")
                 continue
-            cmd = MCP_SERVERS[name]
-            if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
-                cmd = ["cmd", "/c", *cmd]
-            r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
-                               text=True, env=env, timeout=60)
             lines.append(f"{prof}: MCP {name} " + ("agregado" if r.returncode == 0 else
                                                    f"FALLÓ: {(r.stderr or r.stdout).strip()[-200:]}"))
     return lines
@@ -279,13 +347,18 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
         except json.JSONDecodeError as e:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
-        via_plugin = plugin_enabled(settings)
-        if not via_plugin:  # with the plugin on, a second copy would duplicate /agentic-dev and every hook
+        state = plugin_state(settings, prof)
+        if state == "broken":
+            lines.append(f"{prof}: el plugin {PLUGIN_NAME} está habilitado pero no instalado; se usa la instalación clásica")
+        via_plugin = state == "active"
+        if via_plugin:  # a second copy would shadow the plugin's /agentic-dev and fire every hook twice
+            lines += _retire_classic_files(prof, check)
+        else:
             for src_rel, dst_rel in FILES.items():
                 if _sync(SRC / src_rel, prof / dst_rel, check):
                     lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         try:
-            changes = [] if via_plugin else merge_settings(settings, prof)
+            changes = unmerge_settings(settings) if via_plugin else merge_settings(settings, prof)
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue
@@ -295,7 +368,7 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
             except ValueError as e:  # hooks/commands still installed; only the OTel part is refused
                 lines.append(f"{prof}: OTel no aplicado: {e}")
         if changes:
-            lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
+            lines.append(f"{prof}: {'pendiente' if check else 'aplicado'}: " + ", ".join(changes))
             if not check:
                 _write_settings(sp, settings)
     if not profiles():

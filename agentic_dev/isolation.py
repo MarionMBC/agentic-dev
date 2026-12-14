@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -124,15 +125,28 @@ def _access_only_copy(cred: Path, dst: Path, timeout: int) -> None:
 
 
 def _git_ro_mounts(cwd: Path) -> list[str]:
-    """.git/config and .git/hooks read-only: hooks, core.fsmonitor, core.hooksPath or filters written in the sandbox
-    would otherwise run on the host at its next git command. Objects/refs/index stay writable (commits work)."""
-    out = []
+    """.git is its own mount point (a mount point cannot be renamed: `mv .git` + a fresh .git with core.fsmonitor is
+    refused), with config and hooks — its own and every submodule's — read-only on top: hooks, core.fsmonitor,
+    core.hooksPath or filters written in the sandbox would otherwise run on the host at its next git command.
+    Objects, refs and the index stay writable (commits work)."""
     git = cwd / ".git"
-    if git.is_dir():
-        (git / "hooks").mkdir(exist_ok=True)
-        for rel in ("config", "hooks"):
-            if (git / rel).exists():
-                out += ["-v", f"{git / rel}:/work/.git/{rel}:ro"]
+    if git.is_file():
+        print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor; "
+              "usa un clon si el worker tiene que commitear", file=sys.stderr)
+        return []
+    if not git.is_dir():
+        return []
+    (git / "hooks").mkdir(exist_ok=True)
+    out = ["-v", f"{git}:/work/.git"]
+    ro = [git / "config", git / "hooks"]
+    modules = git / "modules"
+    if modules.is_dir():
+        for cfg in sorted(modules.rglob("config"))[:200]:
+            if cfg.is_file() and (cfg.parent / "HEAD").is_file():  # a submodule gitdir
+                ro += [cfg, cfg.parent / "hooks"]
+    for f in ro:
+        if f.exists():
+            out += ["-v", f"{f}:/work/.git/{f.relative_to(git).as_posix()}:ro"]
     return out
 
 
@@ -172,6 +186,10 @@ def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
     now = time.time()
     for d in base.iterdir():
         try:
+            if d.is_file() and d.name.endswith(".settings.json"):  # hook settings of a run that crashed
+                if now - d.stat().st_mtime > max_age_s:
+                    d.unlink(missing_ok=True)
+                continue
             if not d.is_dir():
                 continue
             mtime = d.stat().st_mtime

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.4.0 — 2026-12-13
+
+### Workers aislados (TASK-007)
+- **`agentic-dev claude … --isolation docker|wsl`** (o `AGENTIC_DEV_WORKER_ISOLATION` / `workers.isolation`).
+- **docker**: imagen `agentic-dev-worker:2.1.337` (`docker/worker.Dockerfile`, Node 22 por digest, claude-code
+  2.1.337), que se construye sola. El worker solo ve el repo en `/work`, una copia descartable de las credenciales y
+  el framework en solo lectura, sin conectores de claude.ai (`--strict-mcp-config`). Corre con `--cap-drop ALL`,
+  `no-new-privileges` y límites de memoria, CPU y procesos. Hay `timeout` dentro del contenedor y `docker kill` como
+  respaldo. La copia se borra siempre, y los restos de corridas caídas se limpian.
+- **wsl**: `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` / `workers.wsl_distro`), con los tokens
+  reenviados por `WSLENV`. La distro se valida y se rechaza `docker-desktop`. Aísla las herramientas y los procesos,
+  no los archivos.
+- El guard corre dentro del sandbox. Verificado en vivo: bloquea leer la copia de credenciales.
+- Guard: `.credentials.json` de Claude cuenta como secreto, tanto con Read como con cat/head.
+- `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
+
 ## 2.3.0 — 2026-12-13
 
 ### Plugin de Claude Code (TASK-006)

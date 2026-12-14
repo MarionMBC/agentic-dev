@@ -305,6 +305,14 @@ def _claude_env(profile: Path) -> dict:
     return env
 
 
+def _cmd_exe() -> str:
+    """cmd.exe from the OS (GetSystemDirectoryW), not from env vars: it is persisted into the MCP config."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)
+    return str(Path(buf.value if n else r"C:\Windows\System32") / "cmd.exe")
+
+
 def install_mcp(names: list[str], check: bool = False) -> list[str]:
     """`claude mcp add --scope user` for each requested server in every profile; never replaces an existing one."""
     unknown = [n for n in names if n not in MCP_SERVERS]
@@ -327,8 +335,7 @@ def install_mcp(names: list[str], check: bool = False) -> list[str]:
                     continue
                 cmd = MCP_SERVERS[name]
                 if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
-                    comspec = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
-                    cmd = [str(comspec), "/c", *cmd]
+                    cmd = [_cmd_exe(), "/c", *cmd]
                 r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
                                    text=True, encoding="utf-8", errors="replace", env=env, timeout=120, cwd=prof)
             except subprocess.TimeoutExpired:

@@ -264,7 +264,7 @@ digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
-| el repo en `/work` (lectura y escritura); `.git` es un montaje propio (no se puede mover) con su config y sus hooks (también los de submódulos) en **solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| el repo en `/work` (lectura y escritura), con **todo `.git` en solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
 | solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
 | el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
 
@@ -279,13 +279,20 @@ error.
   de larga duración, y nunca se copia nada de vuelta al host. Si el access token vence antes del `--timeout`, la
   corrida se rechaza: abre `claude` en el host para renovarlo, o usa `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
   que es lo recomendado para corridas largas.
-- **Git**: los cambios a `.git/config` o a los hooks hechos adentro fallan, así que no hay hooks, `core.fsmonitor` ni
-  filtros que después se ejecuten en el host. Los commits llevan el `user.name`/`user.email` del repo.
+- **Git**: `.git` es de solo lectura. El worker edita los archivos y puede usar `git log`/`diff`, pero no commitea:
+  commitea el host después de revisar. Un `.git` escribible compartido con el host no se puede proteger de a partes
+  (`commondir`, gitlinks a repos anidados, `alternates`, `info/exclude`… cada uno hace que el siguiente git del host
+  ejecute o esconda lo plantado). Al terminar, un repo git anidado que haya creado el worker se aparta
+  (`.git.quarantined-<id>`), los symlinks nuevos se reportan como `ALERTA sandbox` y agentic-dev nunca escribe sus
+  reportes a través de un symlink.
+- **Framework**: el contenedor monta una copia propia del framework, así que si el repo de trabajo es el propio
+  agentic-dev, editar `/work/agentic_dev` no cambia el guard.
 - **Limpieza**: cada corrida anota su plazo (con tope), y una corrida caída la limpia la siguiente.
 
 Límites:
 - El guard es una capa más, no una barrera: con red y la API de Anthropic, un worker decidido puede usar el access
-  token mientras dure.
+  token mientras dure. El guard bloquea a propósito cualquier comando de lectura que nombre `.credentials.json`
+  (también `grep '.credentials.json' src/`).
 - El contenedor tiene red, porque necesita la API, y desde ahí se llega a servicios del host vía `host.docker.internal`.
   Usa `--network` en tu fork si quieres un proxy con lista blanca.
 - Lo que el worker escriba en el repo (scripts de `package.json`, `conftest.py`…) **se ejecuta en el host** cuando

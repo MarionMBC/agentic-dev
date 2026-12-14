@@ -28,6 +28,33 @@ def redact(text: str) -> str:
     return text
 
 
+def safe_write(path: Path, text: str, root: Path | None = None) -> None:
+    """Write `text` to `path` never following a symlink: a sandboxed worker controls the repo (and .agent/) and could
+    plant `report.md -> ~/.bashrc` for the host to write through. Refuses symlinks on the path (from `root` down) and
+    replaces the target atomically (os.replace swaps the name, it does not write through a link)."""
+    import tempfile
+    path = Path(path)
+    parts = [path, *path.parents]
+    if root is not None:
+        root = Path(root)
+        try:
+            path.relative_to(root)
+        except ValueError:
+            raise OSError(f"fuera de {root}: {path}") from None
+        parts = [p for p in parts if p == root or root in p.parents]
+    for p in parts:
+        if p.is_symlink():
+            raise OSError(f"symlink en la ruta, no se escribe: {p}")
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 

@@ -16,9 +16,10 @@
   se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
 - El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
   vence antes del `--timeout` se rechaza con instrucciones.
-- Endurecimiento: `--read-only` con tmpfs. `.git` es su propio punto de montaje, así que `mv .git` falla; su config
-  y sus hooks, también los de los submódulos, van en solo lectura. El settings de hooks también va en solo lectura, y
-  el guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete.
+- Endurecimiento: `--read-only` con tmpfs y **todo `.git` en solo lectura**: el worker no commitea, commitea el host.
+  Al terminar, los repos anidados creados por el worker se apartan y los symlinks nuevos se reportan. El host escribe
+  sus reportes sin seguir symlinks (`util.safe_write`). El framework se monta como copia propia y su settings de hooks
+  va en solo lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete.
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.
@@ -28,6 +29,7 @@
   o Grep/Glob). Siguen permitidos `cp .env.example .env` y las redirecciones `> .env`.
 - `security-ai` respeta `workers.isolation`, y una `.agent/config.json` inválida da un error claro en vez de un traceback.
 - `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
+- Guard: todas las comprobaciones de lectura de secretos son lineales (un comando de 200 KB se analiza en menos de 0,4 s).
 
 ## 2.3.0 — 2026-12-13
 

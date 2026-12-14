@@ -47,25 +47,51 @@ RULES: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, rx i
     ("remote-write", r"\bgh\s+(pr\s+(merge|close)|repo\s+(delete|archive|edit)|issue\s+(close|delete)|api\s+[^\n]*-X\s*(DELETE|PUT|PATCH|POST))"),
 ]]
 
-# commands that read a secret file. Detector = verb anywhere before the secret (catches sudo/env/xargs/$(...)
-# wrappers); redirect targets are dropped first (`> .env` writes, it does not read). cp/mv-like verbs are checked per
-# token: a secret as the *source* is a read, as the destination (cp .env.example .env) is setup.
+# commands that read a secret file. Linear checks only (the hook runs on every tool call; a padded command must not
+# stall it past its timeout):
+# - a read verb anywhere before a secret token in the same segment (catches sudo/env/xargs/$(...) wrappers);
+# - inline interpreter code (-c/-e) naming a secret;
+# - cp/mv-like verbs: a secret as the *source* is a read, as the destination (cp .env.example .env) is setup.
+# Redirect targets, --exclude=… and --env-file=… are dropped first: they write, filter or load, they do not print.
 _ENV_RX = r"\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b"
 _READ_VERBS = (r"cat|type|more|less|head|tail|bat|Get-Content|gc|findstr|grep|egrep|rg|sed|awk|base64|xxd|od|strings|jq|"
                r"nl|tac|hexdump|sort|uniq|diff|cut|dd|tar|zip|7z|gzip|curl|wget|source|Select-String")
-_SECRET_READ = re.compile(rf"\b({_READ_VERBS})\b[^\n;&|]*(^|[\s\\/'\"<=@])({_ENV_RX})", re.I)
-# Claude's OAuth file: any mention, any verb
-_CRED_ANY = re.compile(r"\.credentials\.json|(^|[\s\\/'\"=@])\.cred[\w.*?\[\]-]*", re.I)
-# a Claude config dir itself, or a glob directly inside it (where .credentials.json lives); commands/x.md is fine
-_CFG_DIR = r"[^\s'\"]*\.claude[\w-]*([\\/]+[.*?\[][^\s'\"\\/;&|)]*)?[\\/]*(?=$|[\s'\";&|)])"
-_CFG_READ = re.compile(rf"\b({_READ_VERBS}|cd|pushd|cp|mv|rsync|scp|Copy-Item)\b[^\n;&|]*(^|[\s'\"=])({_CFG_DIR})", re.I)
-# interpreters whose inline code reads .env
-_CODE_READ = re.compile(rf"\b(python[\d.]*|py|node|perl|ruby|deno|bun)(\.exe)?\s+([^\n]*?\s)?(-c|-e|--eval|-p|-pe|-ne)\s"
-                        rf"[^\n]*(^|[^\w.])({_ENV_RX})", re.I)
-_REDIRECT = re.compile(r"(\d?>>?|&>>?)\s*(?!&)[^\s;&|]+")
+_READ_VERB = re.compile(rf"\b({_READ_VERBS})\b", re.I)
+_COPYISH_VERB = re.compile(rf"\b({_READ_VERBS}|cd|pushd|cp|mv|rsync|scp|Copy-Item|ln|install)\b", re.I)
+_ENV_TOKEN = re.compile(rf"(^|[\s\\/'\"<=@])({_ENV_RX})", re.I)
+# Claude's OAuth file, or a glob that can expand to it
+_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.c(red[\w-]*)?[*?\[][^\s'\"]*)", re.I)
+# a Claude config dir under a home (where .credentials.json lives), itself or a glob directly inside it; the
+# project's own .claude/ (commands, settings) and ~/.claude/commands/x.md are fine
+_HOME = r"(~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s'\"]+|/root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"]+)"
+_CFG_TOKEN = re.compile(rf"{_HOME}[\\/]+\.claude[\w-]*([\\/]+[.*?\[][^\s'\"\\/;&|)]*)?[\\/]*(?=$|[\s'\";&|)])",
+                        re.I)
+_INTERP = re.compile(r"\b(python[\d.]*|py|node|perl|ruby|deno|bun)(\.exe)?\b", re.I)
+_INLINE_FLAG = re.compile(r"(^|\s)(-c|-e|--eval|-p|-pe|-ne)\s")
+_SECRET_IN_CODE = re.compile(rf"(^|[^\w.])({_ENV_RX}|\.credentials\.json)", re.I)
+_DUP_FD = re.compile(r"\d*>&\d*-?")
+_REDIRECT = re.compile(r"(\d?>>?|&>>?)\s*[^\s;&|<]+")
+_NOT_A_READ = re.compile(r"--(exclude|env-file)(=|\s+)\S+", re.I)
 _COPY_VERBS = {"cp", "mv", "scp", "rsync", "copy", "copy-item", "move-item", "install", "ln"}
 _WRAPPERS = {"sudo", "doas", "env", "timeout", "nice", "nohup", "xargs", "busybox", "command", "exec", "stdbuf",
              "time", "ionice"}
+
+
+def _verb_then_token(seg: str, verb: re.Pattern, token: re.Pattern) -> bool:
+    """A verb anywhere before a secret token in the same segment: first verb vs every later token (linear)."""
+    v = verb.search(seg)
+    return bool(v) and token.search(seg, v.end() - 1) is not None
+
+
+def _code_reads_secret(cmd: str) -> bool:
+    for i, m in enumerate(_INTERP.finditer(cmd)):
+        if i >= 64:
+            return False
+        line = cmd[m.end():].split("\n", 1)[0]
+        f = _INLINE_FLAG.search(line)
+        if f and _SECRET_IN_CODE.search(line, f.end()):
+            return True
+    return False
 
 
 def _tokens(seg: str) -> list[str]:
@@ -88,18 +114,26 @@ def _unwrap(toks: list[str]) -> list[str]:
     return toks
 
 
+def _is_env_name(tok: str) -> bool:
+    return re.fullmatch(_ENV_RX, re.split(r"[\\/]", tok)[-1], re.I) is not None
+
+
 def _secret_read(cmd: str) -> bool:
-    if _CRED_ANY.search(cmd):
-        return True
-    scrub = _REDIRECT.sub(" ", cmd)
-    if _SECRET_READ.search(scrub) or _CFG_READ.search(scrub) or _CODE_READ.search(scrub):
+    scrub = _NOT_A_READ.sub(" ", _REDIRECT.sub(" ", _DUP_FD.sub(" ", cmd)))
+    if _code_reads_secret(scrub):
         return True
     for seg in re.split(r"[\n;&|]+", scrub):
+        if (_verb_then_token(seg, _READ_VERB, _ENV_TOKEN) or _verb_then_token(seg, _COPYISH_VERB, _CRED_TOKEN)
+                or _verb_then_token(seg, _COPYISH_VERB, _CFG_TOKEN)):
+            return True
         toks = _unwrap(_tokens(seg))
-        if not toks or re.split(r"[\\/]", toks[0])[-1].lower().removesuffix(".exe") not in _COPY_VERBS:
+        if not toks:
             continue
+        verb = re.split(r"[\\/]", toks[0])[-1].lower().removesuffix(".exe")
         files = [t for t in toks[1:] if not t.startswith("-")]
-        if any(re.fullmatch(_ENV_RX, re.split(r"[\\/]", t)[-1], re.I) for t in files[:-1]):
+        if verb == "." and any(_is_env_name(t) for t in files):
+            return True  # `. ./.env` is `source .env`
+        if verb in _COPY_VERBS and any(_is_env_name(t) for t in files[:-1]):
             return True  # a secret as a source (not the destination)
     return False
 

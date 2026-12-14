@@ -16,7 +16,7 @@ from . import (artifacts, claude_worker, gates, isolation, knowledge, panel, qua
 from .discover import discover
 from .dockerize import plan_docker
 from .hermes_setup import doctor, install_global, set_autonomy, trust_project
-from .util import find_root
+from .util import find_root, safe_write
 
 GLOBAL_KNOWLEDGE = Path.home() / ".agentic-dev" / "knowledge"
 
@@ -574,8 +574,8 @@ def cmd_security_ai(root: Path, a) -> int:
     dst = td or root / ".agent" / "reports"
     dst.mkdir(parents=True, exist_ok=True)
     f = dst / ("security-ai.md" if td else "security-ai-latest.md")
-    f.write_text(f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n{rec['result']}\n",
-                 encoding="utf-8")
+    safe_write(f, f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n{rec['result']}\n",
+               root=root)
     print(rec["result"][-4000:])
     print(f"→ {f}")
     return 1 if rec["is_error"] else 0

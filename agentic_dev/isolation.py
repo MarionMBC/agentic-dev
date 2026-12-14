@@ -124,46 +124,66 @@ def _access_only_copy(cred: Path, dst: Path, timeout: int) -> None:
     dst.write_text(json.dumps({"claudeAiOauth": {**keep, "accessToken": token}}), encoding="utf-8")
 
 
-def _git_ro_mounts(cwd: Path) -> list[str]:
-    """.git is its own mount point (a mount point cannot be renamed: `mv .git` + a fresh .git with core.fsmonitor is
-    refused), with config and hooks — its own and every submodule's — read-only on top: hooks, core.fsmonitor,
-    core.hooksPath or filters written in the sandbox would otherwise run on the host at its next git command.
-    Objects, refs and the index stay writable (commits work)."""
+def _git_mounts(cwd: Path) -> list[str]:
+    """The whole .git read-only. A writable .git shared with the host cannot be made safe piecemeal: commondir, a
+    gitlink to a nested repo, alternates, info/exclude… each makes the host's next git command run or hide what the
+    sandbox planted. The worker edits the working tree; the host reviews and commits."""
     git = cwd / ".git"
     if git.is_file():
-        print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor; "
-              "usa un clon si el worker tiene que commitear", file=sys.stderr)
+        print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",
+              file=sys.stderr)
         return []
-    if not git.is_dir():
-        return []
-    (git / "hooks").mkdir(exist_ok=True)
-    out = ["-v", f"{git}:/work/.git"]
-    ro = [git / "config", git / "hooks"]
-    modules = git / "modules"
-    if modules.is_dir():
-        for cfg in sorted(modules.rglob("config"))[:200]:
-            if cfg.is_file() and (cfg.parent / "HEAD").is_file():  # a submodule gitdir
-                ro += [cfg, cfg.parent / "hooks"]
-    for f in ro:
-        if f.exists():
-            out += ["-v", f"{f}:/work/.git/{f.relative_to(git).as_posix()}:ro"]
-    return out
+    return ["-v", f"{git}:/work/.git:ro"] if git.is_dir() else []
 
 
-def _git_identity(cwd: Path) -> list[str]:
-    """Commits inside the sandbox carry the host repo's identity (the container has no git config)."""
-    out = []
-    for key, names in (("user.name", ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME")),
-                       ("user.email", ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"))):
-        try:
-            v = subprocess.run(["git", "config", key], cwd=str(cwd), capture_output=True, text=True,
-                               timeout=20).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            v = ""
-        if v:
-            for n in names:
-                out += ["-e", f"{n}={v}"]
-    return out
+_SCAN_SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".dart_tool", "build", "dist", ".gradle"}
+
+
+def tree_snapshot(cwd: Path, limit: int = 200_000) -> set[str]:
+    """Nested git dirs/files and symlinks in the working tree (what a sandbox could plant for the host to trip on)."""
+    found: set[str] = set()
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(cwd, followlinks=False):
+        rel = os.path.relpath(dirpath, cwd)
+        for name in dirnames + filenames:
+            n += 1
+            full = os.path.join(dirpath, name)
+            if name == ".git" and rel != ".":
+                found.add(f"git:{os.path.join(rel, name)}")
+            elif os.path.islink(full):
+                found.add(f"link:{os.path.join(rel, name)}")
+        dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP and not os.path.islink(os.path.join(dirpath, d))]
+        if n > limit:
+            break
+    return found
+
+
+def quarantine_new(cwd: Path, before: set[str], run_id: str) -> list[str]:
+    """New nested .git (a host `git add` would register it as a submodule whose config then runs on the host) is
+    renamed out of git's reach; new symlinks are reported (agentic-dev never writes through them)."""
+    alerts = []
+    for item in sorted(tree_snapshot(cwd) - before):
+        kind, rel = item.split(":", 1)
+        if kind == "git":
+            src = cwd / rel
+            dst = src.with_name(f".git.quarantined-{run_id}")
+            try:
+                src.rename(dst)
+                alerts.append(f"repo git anidado creado por el worker: {rel} → apartado como {dst.name}")
+            except OSError as e:
+                alerts.append(f"repo git anidado creado por el worker: {rel} (no se pudo apartar: {e})")
+        else:
+            alerts.append(f"symlink creado por el worker: {rel} → {os.readlink(cwd / rel)}")
+    return alerts
+
+
+def _framework_copy(dst: Path) -> Path:
+    """The sandbox mounts its own copy of the framework: when the repo being worked on IS agentic-dev, /work and the
+    mounted guard must not be the same files."""
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache")
+    shutil.copytree(PKG_ROOT / "agentic_dev", dst / "agentic_dev", ignore=ignore)
+    shutil.copytree(PKG_ROOT / "hermes", dst / "hermes", ignore=ignore)
+    return dst
 
 
 def _remove(d: Path, tries: int = 5) -> bool:
@@ -239,6 +259,9 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             raise
     settings = STATE_DIR / "isolation" / f"{run_id}.settings.json"  # mounted read-only: the worker cannot edit its hooks
     settings.write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
+    fw = _framework_copy(cfg.with_name(f"{run_id}-fw"))
+    (fw / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
+    before = tree_snapshot(cwd)
     name = f"agentic-worker-{run_id}"
     uid, gid = (os.getuid(), os.getgid()) if os.name != "nt" else (1000, 1000)
     argv = [docker, "run", "--rm", "-i", "--name", name, "--init",
@@ -247,18 +270,17 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             # root fs read-only; writable scratch in RAM only
             "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", f"/home/node:uid={uid},gid={gid},mode=0700",
             "-v", f"{cwd}:/work", "-w", "/work",
-            *_git_ro_mounts(cwd),
+            *_git_mounts(cwd),
             "-v", f"{cfg}:{CONTAINER_CFG}",
             # account-synced plugins land in RAM, never on the host (and never in the credentials dir we delete)
             "--tmpfs", f"{CONTAINER_CFG}/plugins:uid={uid},gid={gid},mode=0700",
-            "-v", f"{PKG_ROOT}:/opt/agentic-dev:ro",
+            "-v", f"{fw}:/opt/agentic-dev:ro",
             "-v", f"{settings}:{SETTINGS_IN_CONTAINER}:ro",
             "-e", f"CLAUDE_CONFIG_DIR={CONTAINER_CFG}", "-e", "AGENTIC_DEV_AUTONOMY=full",
             "-e", f"AGENTIC_DEV_CLAUDE_CONFIG_DIR={CONTAINER_CFG}",
             "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/work"]
     if os.name != "nt":  # bind mounts keep host ownership: run as the caller, with a writable HOME
         argv += ["--user", f"{uid}:{gid}", "-e", "HOME=/tmp"]
-    argv += _git_identity(cwd)
     for k in (*tokens, *_passed_guard_vars(environ)):
         argv += ["-e", k]  # by name: the value comes from this process's env, never from argv
     # --strict-mcp-config + empty config: no claude.ai connectors (mail, drive…) inside the sandbox
@@ -269,7 +291,10 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
 
     def cleanup() -> None:
         _remove(cfg)
+        _remove(fw)
         settings.unlink(missing_ok=True)
+        for a in quarantine_new(cwd, before, run_id):
+            print(f"ALERTA sandbox: {a}", file=sys.stderr)
 
     def on_timeout() -> None:
         subprocess.run([docker, "kill", name], capture_output=True, timeout=60)

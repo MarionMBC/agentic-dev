@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,24 @@ RESEARCH_SECTIONS = [
     ("compute.md", "Experimentos computacionales"), ("formal.md", "Formalización (Lean)"),
 ]
 
+
+
+def _demote(body: str) -> str:
+    """A section body, worker-written notes included, cannot pose as a top-level section of the report: outside code
+    blocks, h1 lines are dropped and other headings go one level down; a code block left open is closed here, so it
+    cannot swallow the next section's heading or expose a fake one."""
+    out, fence = [], False
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif not fence:
+            if re.match(r"^\s*#\s", line):
+                continue
+            line = re.sub(r"^\s*(#{1,5})\s+", r"#\1 ", line)
+        out.append(line)
+    if fence:
+        out.append("```")
+    return "\n".join(out)
 
 def _git(root: Path, *args: str) -> str:
     try:
@@ -101,7 +120,7 @@ def build(root: Path, task_id: str) -> Path:
     for fname, title in (RESEARCH_SECTIONS if research else SECTIONS):
         for p in sorted(d.glob(fname)):
             body = redact(p.read_text(encoding="utf-8", errors="replace"))
-            body = "\n".join(line for line in body.splitlines() if not line.startswith("# "))
+            body = _demote(body)
             label = f"{title}: {p.stem.split('-', 1)[1]}" if "*" in fname else title
             out += [f"## {label}", "", body.strip(), ""]
     out += ["## Archivos modificados", "", "```", redact(changed) or "(sin cambios en working tree)", "```", ""]
@@ -117,7 +136,7 @@ def build(root: Path, task_id: str) -> Path:
     out += ["## Timeline", "", *[f"- {h['at']} {h['from'] or '·'} → {h['to']} {redact(h['note'])}" for h in st["history"]], ""]
     for fname, title in [("pending.md", "Pendientes"), ("risks.md", "Riesgos conocidos")]:
         if (d / fname).exists():
-            out += [f"## {title}", "", redact((d / fname).read_text(encoding="utf-8")).strip(), ""]
+            out += [f"## {title}", "", _demote(redact((d / fname).read_text(encoding="utf-8"))).strip(), ""]
     if not research:
         out += ["## Sugerencia git (no ejecutado)", "", f"- Rama: `{st.get('suggested_branch') or 'feat/' + st['dir'].split('-', 3)[-1][:40]}`",
                 f"- Commit: `{st.get('suggested_commit') or st['title']}`", ""]

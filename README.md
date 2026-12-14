@@ -254,6 +254,92 @@ Criterios:
 - Los Dockerfile y compose que ya tenga el proyecto no se tocan.
 - `--propose-docker` sólo escribe una propuesta en `.agent/docker/proposed/` cuando el repo no tiene ninguno.
 
+## Workers aislados (`--isolation docker|wsl`)
+
+`agentic-dev claude "<encargo>" --task T --isolation docker` corre el worker en un contenedor (también se puede
+fijar con `AGENTIC_DEV_WORKER_ISOLATION` o con `"workers": {"isolation": "docker"}` en `.agent/config.json`; con el
+valor configurado, también `security-ai` corre aislado). La imagen se llama `agentic-dev-worker:2.1.337-<hash>`, donde
+el hash sale del Dockerfile, así que editarlo produce una imagen nueva. La define `docker/worker.Dockerfile` (Node 22 con
+digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la primera vez.
+
+| El contenedor ve | El contenedor no ve |
+|---|---|
+| una **copia** del repo en `/work` (sin archivos ignorados, sin `.env` ni otros secretos, sin symlinks; de `.agent/` solo los `.md` de contexto y la carpeta de la tarea en curso); el `.git` del host y `node_modules`/`.venv`… en solo lectura | tu repo real, tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
+| el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
+
+Además: `--read-only` (solo `/tmp`, el home y los plugins son tmpfs en RAM), `--cap-drop ALL`, `no-new-privileges`,
+4 GB, 2 CPU, 512 procesos, y `timeout` dentro del contenedor, con `docker kill` como respaldo también ante Ctrl+C o un
+error.
+
+- **Guard**: corre adentro con la misma configuración que en el host. Las variables `AGENTIC_DEV_RUNNER`, `_ALLOW`,
+  `_PROTECTED_BRANCHES`, `_RUNNER_DENY_HOSTS` y `_GUARD` se pasan por nombre. Usa `/usr/bin/python3 -I`, así que un
+  paquete `agentic_dev` o un `.pth` plantado por el worker no lo reemplazan.
+- **Credenciales**: el contenedor no recibe el refresh token, por lo que no puede rotar tu login ni llevarse un token
+  de larga duración, y nunca se copia nada de vuelta al host. Si el access token vence antes del `--timeout`, la
+  corrida se rechaza: abre `claude` en el host para renovarlo, o usa `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
+  que es lo recomendado para corridas largas.
+- **El host nunca presta su árbol.** El worker trabaja sobre una copia (staging) con los archivos versionados y sin
+  versionar del repo, sin los ignorados. `.agent/` sí se incluye, para que el worker lea el spec. Al terminar, el host
+  compara la copia con el manifiesto que hizo al copiar, en Python y sin correr git sobre lo que dejó el worker. Solo
+  aplica archivos regulares nuevos, modificados o borrados. **No aplica**, y deja una copia en
+  `~/.agentic-dev/quarantine/<id>/` con una `ALERTA sandbox` (que también queda en `workers.jsonl` y en el reporte
+  del worker):
+  - symlinks y archivos especiales;
+  - cualquier ruta con un nombre que git o Windows puedan tomar por `.git` (`.GIT`, `.git.`, `git~1`): así no entran
+    repos anidados, gitfiles repuntados ni submódulos alterados;
+  - rutas que el host ejecuta o en las que confía sin pedirlo: `.claude/`, `.mcp.json`, `.vscode/`, `.idea/`,
+    `.devcontainer/`, `.husky/`, `.githooks/`, `.cursor/`, `.zed/`, `.envrc`, `.gitmodules`, `mise.toml`,
+    `.pre-commit-config.yaml`, `lefthook.yml`, y `.gitignore`/`.gitattributes` a cualquier profundidad (una regla
+    del worker podría esconder sus propios archivos nuevos del diff);
+  - nombres de secretos (`.env`, `*.pem`, `id_rsa`, `.npmrc`, `service-account*.json`…) y `*.pth`;
+  - nombres que Windows no conserva tal cual (punto o espacio final, `~1`, `CON`/`NUL`…): `.claude.` abre `.claude`;
+  - en `.agent/` (ignorado por git, así que nunca aparece en un diff), todo salvo notas e imágenes (`.md`, `.txt`,
+    `.png`, `.jpg`, `.webp`) de la tarea en curso: `config.json` define los comandos de los gates; las skills, el
+    contexto (`decisions.md`, `known-issues.md`…) y las otras tareas guían al orquestador; el estado, los veredictos,
+    `formal-check.json`, `report.md` y `publish/` los genera el host;
+  - archivos nuevos que tu `.gitignore` ignora (no se verían en `git diff`): quedan en la cuarentena con una alerta
+    resumida; `__pycache__`/`*.pyc`/dependencias a cualquier profundidad se descartan (un `.pyc` fabricado correría
+    en tus gates);
+  - renombres que solo cambian mayúsculas en un disco que no las distingue (no se borra nada);
+  - escrituras que en el host pasarían por un symlink o una junction;
+  - archivos que tú cambiaste en el host durante la corrida: gana tu versión.
+
+  Cambios a `spec.md`/`request.md`/`plan.md` de la tarea y a `CLAUDE.md`/`AGENTS.md` se aplican con una alerta (la próxima sesión los lee: revisa el diff). Antes de
+  traer nada se confirma que el contenedor ya no existe; si no se puede, no se aplica nada y la copia queda en la
+  cuarentena. Si `.git/config` tiene credenciales (`extraheader`, `usuario:clave@` en una URL), la corrida se rechaza:
+el contenedor lo vería y tiene red. El reporte HTML de la tarea solo embebe imágenes de su propia carpeta
+`screenshots/`; cualquier otra ruta o URL se muestra como texto.
+
+  Si un worker tenía que tocar una de esas rutas a propósito, el cambio está en la cuarentena para copiarlo a mano.
+- **Git**: el `.git` del host entra en solo lectura, para `git log` y `git diff`. El worker no commitea: commitea el
+  host después de revisar.
+- **Framework**: el contenedor monta una copia propia del framework, así que si el repo de trabajo es el propio
+  agentic-dev, editar `/work/agentic_dev` no cambia el guard.
+- **Limpieza**: cada corrida anota su plazo (con tope), y una corrida caída la limpia la siguiente.
+
+Límites:
+- El guard es una capa más, no una barrera: con red y la API de Anthropic, un worker decidido puede usar el access
+  token mientras dure. El guard bloquea a propósito cualquier comando de lectura que nombre `.credentials.json`
+  (también `grep '.credentials.json' src/`).
+- El contenedor tiene red, porque necesita la API, y desde ahí se llega a servicios del host vía `host.docker.internal`.
+  Usa `--network` en tu fork si quieres un proxy con lista blanca.
+- Lo que el worker escriba en el repo (scripts de `package.json`, `conftest.py`…) **se ejecuta en el host** cuando
+  después corren `agentic-dev gates` o tus tests. Revisa el diff antes de correr gates de una corrida no confiable.
+- Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que git no funciona ahí; usa un
+  clon.
+- Las dependencias ignoradas fuera de `node_modules`, `.venv`, `venv`, `.dart_tool`, `vendor`, `.gradle` y `Pods` no
+  entran en la copia: el worker las tiene que instalar adentro.
+- `npm install -g` de claude-code fija la versión, no sus dependencias transitivas.
+
+`--isolation wsl` corre `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` o `workers.wsl_distro`), con el
+login propio de esa distro (`npm i -g @anthropic-ai/claude-code` y `claude` una vez adentro). La distro necesita
+`python3` >= 3.11 para el guard: si no lo tiene, se rechaza antes de lanzar el worker, en vez de correr sin guard. Aísla
+las herramientas,
+**no** los archivos ni los procesos de Windows: WSL monta `C:` en `/mnt/c` y su interop deja lanzar `cmd.exe` o
+`powershell.exe` fuera del sandbox (desactívalo con `[interop] enabled=false` en `/etc/wsl.conf` de la distro). Para aislar archivos, usa Docker. No verificado en
+vivo en la máquina de desarrollo: solo tiene la VM interna de Docker Desktop, que se rechaza.
+
 ## Seguridad del propio sistema
 
 | Categoría | Interactivo | Desatendido (`-z`) |

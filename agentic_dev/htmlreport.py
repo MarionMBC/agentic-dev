@@ -13,6 +13,8 @@ import re
 import shutil
 from pathlib import Path
 
+from .util import is_link_like
+
 INLINE_BUDGET = 12 * 1024 * 1024  # artifact pages cap at 16 MiB
 
 CSS = """
@@ -30,32 +32,55 @@ a{color:inherit}
 """
 
 
+def _no_ctl(s: str) -> str:
+    """The placeholder characters (\\0 images, \\x01 links) never reach the output, not even inside code."""
+    return s.replace("\0", "").replace("\x01", "")
+
+
 def _inline(text: str, img_src) -> str:
     out, pos = [], 0
     for m in re.finditer(r"`([^`]+)`", text):
         out.append(_inline_plain(text[pos:m.start()], img_src))
-        out.append(f"<code>{html.escape(m.group(1))}</code>")
+        out.append(f"<code>{html.escape(_no_ctl(m.group(1)))}</code>")
         pos = m.end()
     out.append(_inline_plain(text[pos:], img_src))
     return "".join(out)
 
 
 def _inline_plain(text: str, img_src) -> str:
-    t = html.escape(text, quote=False)
+    # \0 marks images and \1 marks links below: never taken from the input, so the two cannot be confused
+    t = html.escape(_no_ctl(text), quote=True)  # quotes too: a link cannot break out of href="…"
+    figs: list[str] = []  # built last: link/bold rules must never run over an image's generated attributes
 
     def img(m):
+        figs.append(_figure(m))
+        return f"\0{len(figs) - 1}\0"
+
+    def _figure(m):
         alt, src = m.group(1), html.unescape(m.group(2))
-        return f'<figure><img alt="{html.escape(alt)}" src="{img_src(src)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+        resolved = img_src(src)
+        if resolved is None:  # not one of the task's own screenshots: shown as text, never fetched or embedded
+            return f'<span class="cap">[imagen omitida: {html.escape(src)}]</span>'
+        return f'<figure><img alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
 
     t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
-    t = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
-    t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
+    # \0 excluded: an image placeholder inside a link would put a <figure> (and its quotes) into href="…"
+    links: list[str] = []  # placeholders too: bold must not run inside href="…"
+
+    def link(m):
+        text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", m.group(1))
+        links.append(f'<a href="{m.group(2)}">{text}</a>')
+        return f"\x01{len(links) - 1}\x01"
+
+    t = re.sub(r"(?<!!)\[([^\]\0\x01]+)\]\((https?://[^)\s\0\x01]+)\)", link, t)
+    t = re.sub(r"\*\*([^*\0\x01]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
-    return t
+    t = re.sub(r"\x01(\d+)\x01", lambda m: links[int(m.group(1))], t)
+    return re.sub(r"\0(\d+)\0", lambda m: figs[int(m.group(1))], t)
 
 
-def md_to_html(md: str, img_src=lambda s: html.escape(s)) -> str:
+def md_to_html(md: str, img_src=lambda s: None) -> str:
     lines, out, i = md.splitlines(), [], 0
     para: list[str] = []
 
@@ -75,10 +100,10 @@ def md_to_html(md: str, img_src=lambda s: html.escape(s)) -> str:
             while j < len(lines) and not lines[j].strip().startswith("```"):
                 buf.append(lines[j])
                 j += 1
-            out.append("<pre><code>" + html.escape("\n".join(buf)) + "</code></pre>")
+            out.append("<pre><code>" + html.escape(_no_ctl("\n".join(buf))) + "</code></pre>")
             i = j + 1
             continue
-        m = re.match(r"^(#{1,4})\s+(.*)", s)
+        m = re.match(r"^(#{1,6})\s+(.*)", s)
         if m:
             flush()
             n = len(m.group(1))
@@ -110,21 +135,33 @@ def build_html(task_dir: Path, title: str) -> tuple[Path, list[Path]]:
     report = (task_dir / "report.md").read_text(encoding="utf-8")
     pub = task_dir / "publish"
     pub.mkdir(exist_ok=True)
-    shots = sorted((task_dir / "screenshots").glob("*.png")) if (task_dir / "screenshots").exists() else []
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    shots = sorted(p for p in (task_dir / "screenshots").iterdir() if p.suffix.lower() in exts) \
+        if (task_dir / "screenshots").is_dir() else []
     inline = sum(p.stat().st_size for p in shots) * 4 // 3 < INLINE_BUDGET
     extra: list[Path] = []
 
-    def img_src(src: str) -> str:
-        p = task_dir / src
-        if not p.is_file():
-            return html.escape(src)
+    shots_dir = (task_dir / "screenshots").resolve()
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+    def img_src(src: str) -> str | None:
+        """Only the task's own screenshots: report.md may quote text a worker wrote, and a path like
+        ../../.claude/.credentials.json must never be embedded or copied into the published page."""
+        if re.match(r"^([a-z][\w+.-]*:|[\\/])", src, re.I):
+            return None  # URL, other scheme, absolute or UNC path (resolving \\host\x would open an SMB connection)
+        try:
+            p = (task_dir / src).resolve()
+        except (OSError, ValueError):
+            return None
+        if p.parent != shots_dir or p.suffix.lower() not in mime or not p.is_file() or is_link_like(task_dir / src):
+            return None
         if inline:
-            return "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
+            return f"data:{mime[p.suffix.lower()]};base64," + base64.b64encode(p.read_bytes()).decode()
         dest = pub / "screenshots" / p.name
         dest.parent.mkdir(exist_ok=True)
         shutil.copy2(p, dest)
         extra.append(dest)
-        return html.escape("screenshots/" + p.name)
+        return "screenshots/" + p.name
 
     body = md_to_html(report, img_src)
     doc = ("<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\">"

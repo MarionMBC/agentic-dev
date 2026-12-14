@@ -1,5 +1,61 @@
 # Changelog
 
+## 2.4.0 — 2026-12-13
+
+### Workers aislados (TASK-007)
+- **`agentic-dev claude … --isolation docker|wsl`** (o `AGENTIC_DEV_WORKER_ISOLATION` / `workers.isolation`).
+- **docker**: imagen `agentic-dev-worker:2.1.337` (`docker/worker.Dockerfile`, Node 22 por digest, claude-code
+  2.1.337), que se construye sola. **El worker trabaja sobre una copia del repo**, sin archivos ignorados, secretos,
+  symlinks ni `.git`. El `.git` del host y las dependencias ignoradas conocidas entran en solo lectura. Al terminar, el
+  host aplica en Python solo los archivos regulares cambiados. Deja fuera, en cuarentena y con alerta:
+  - symlinks;
+  - nombres equivalentes a `.git`;
+  - rutas que el host ejecuta (`.claude/`, `.mcp.json`, `.vscode/`, `.gitmodules`, hooks…);
+  - nombres que Windows no conserva (punto o espacio final, 8.3, dispositivos);
+  - `.gitignore`/`.gitattributes` a cualquier profundidad, `mise.toml`, `.cursor/`, `.zed/`;
+  - todo `.agent/` salvo notas e imágenes de la tarea en curso (la copia tampoco lleva las otras tareas);
+  - archivos nuevos ignorados por git, `__pycache__`/`*.pyc`/`*.pth` y dependencias;
+  - renombres solo de mayúsculas, y escrituras a través de symlinks o junctions del host;
+  - el estado de las tareas;
+  - los archivos que el host cambió durante la corrida.
+
+  Las alertas quedan en `workers.jsonl` y en el reporte del worker. Además: credenciales en una carpeta descartable, el
+  framework en solo lectura, sin conectores de claude.ai (`--strict-mcp-config`), `--cap-drop ALL`,
+  `no-new-privileges` y límites de memoria, CPU y procesos. Hay `timeout` dentro del contenedor y `docker rm -f` como
+  respaldo. Todo se borra siempre, y los restos de corridas caídas se limpian.
+- **wsl**: `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` / `workers.wsl_distro`), con los tokens
+  reenviados por `WSLENV`. La distro se valida y se rechaza `docker-desktop`. Aísla las herramientas y los procesos,
+  no los archivos.
+- El guard corre dentro del sandbox con la misma configuración que en el host: las variables `AGENTIC_DEV_*` del guard
+  se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
+- El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
+  vence antes del `--timeout` se rechaza con instrucciones.
+- Endurecimiento: `--read-only` con tmpfs. El framework se monta como copia propia y su settings de hooks va en solo
+  lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete. Los reportes
+  del worker no se escriben a través de symlinks (`util.safe_write`).
+- Reporte HTML: los links escapan comillas, así que un texto del worker no puede inyectar atributos (`onmouseover`).
+- Reporte HTML: solo embebe imágenes de `screenshots/` de la propia tarea; otra ruta (`../../.claude/.credentials.json`)
+  o una URL externa se muestran como texto.
+- Una corrida aislada se rechaza si `.git/config` (o la config de un submódulo) tiene credenciales: `extraheader`,
+  `usuario:clave@` o un token como usuario (`ghp_…@`).
+- Reporte HTML: las imágenes se arman después de los links y las negritas, así que un link dentro del texto
+  alternativo ya no puede inyectar atributos (`onerror`). Los encabezados de cada sección bajan un nivel, para que una
+  nota no se haga pasar por una sección del reporte. Un link no puede contener una imagen en su URL (el
+  HTML de la figura cerraría el `href`). Una sección que deja un bloque de código abierto se cierra
+  sola, así que no se traga el encabezado de la siguiente.
+- Alerta también cuando el worker cambia `security.md` o `verdict.md` de la tarea. `.git/config` con un token clásico
+  de 40 hex o de Azure DevOps como usuario rechaza la corrida.
+- La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
+- WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
+- El tag de la imagen incluye un hash del Dockerfile.
+- Guard: la lectura de secretos se detecta aunque vaya detrás de envoltorios (`sudo`, `env`, `xargs`, `$(…)`) y en
+  código inline (`python -c`, `node -e`), y cubre más verbos (base64, jq, tar, curl `@.env`, sort, source…). Las
+  credenciales de Claude están bloqueadas con cualquier verbo, al igual que la carpeta de config (con Bash, `cd`, `cp`
+  o Grep/Glob). Siguen permitidos `cp .env.example .env` y las redirecciones `> .env`.
+- `security-ai` respeta `workers.isolation`, y una `.agent/config.json` inválida da un error claro en vez de un traceback.
+- `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
+- Guard: todas las comprobaciones de lectura de secretos son lineales (un comando de 200 KB se analiza en menos de 0,4 s).
+
 ## 2.3.0 — 2026-12-13
 
 ### Plugin de Claude Code (TASK-006)

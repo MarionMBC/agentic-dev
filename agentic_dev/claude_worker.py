@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from .util import now_iso, redact, which
+from .util import now_iso, redact, safe_write, which
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = Path.home() / ".agentic-dev"
@@ -86,8 +86,15 @@ def hook_main(stdin_text: str) -> int:
             hit = guard.classify("terminal", {"command": inp.get("command", "")})
             if hit and hit[0] == "read-secrets":
                 deny = hit
-    elif tool in ("Read", "Grep"):
-        hit = guard.classify("read_file", {"path": inp.get("file_path") or inp.get("path") or ""})
+    elif tool in ("Read", "Grep", "Glob"):
+        path = str(inp.get("file_path") or inp.get("path") or "")
+        hit = guard.classify("read_file", {"path": path})
+        if not hit and tool != "Read":
+            # a search whose tree contains a Claude config dir, or filtered to a secret file name, reads the secret
+            filt = str((inp.get("pattern") if tool == "Glob" else inp.get("glob")) or "")
+            root = re.split(r"[*?\[{]", filt.replace("\\", "/"), maxsplit=1)[0].rsplit("/", 1)[0] if tool == "Glob" else ""
+            if _covers_config_dir(path) or (root and _covers_config_dir(root)) or _SECRET_FILTER.search(filt):
+                hit = ("read-secrets", path or filt)
         if hit:
             deny = hit
     elif tool.startswith("mcp__"):
@@ -101,6 +108,37 @@ def hook_main(stdin_text: str) -> int:
             pass
         return 2  # block even if the message could not be written
     return 0
+
+
+_SECRET_FILTER = re.compile(r"(^|[*/{,])\.(env(?![\w-])(?!\.(example|sample|template|dist)\b)|cred)", re.I)
+
+
+def _config_dirs() -> list[str]:
+    dirs = [os.environ.get(k, "") for k in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR")]
+    home = Path.home()
+    try:
+        dirs += [str(p) for p in home.glob(".claude*") if p.is_dir()]
+    except OSError:
+        pass
+    dirs += [str(home / ".claude"), "/home/node/.claude"]
+    return [_norm_path(d) for d in dirs if d]
+
+
+def _norm_path(p: str) -> str:
+    import posixpath
+    p = os.path.expanduser(p).replace("\\", "/")
+    return posixpath.normpath(p).lower() if os.name == "nt" else posixpath.normpath(p)
+
+
+def _covers_config_dir(path: str) -> bool:
+    """True when a search rooted at `path` reaches a Claude config dir's top level, where .credentials.json lives:
+    the dir itself or any ancestor (/, /home, ~). Its subdirs (commands/, skills/) stay searchable; relative paths
+    resolve against cwd (the repo)."""
+    if not path:
+        return False
+    rooted = re.match(r"^([\\/~]|[A-Za-z]:)", path)  # POSIX-rooted paths count too (Windows 3.13+ isabs says no)
+    p = _norm_path(path if rooted else os.path.join(os.getcwd(), path))
+    return any(p == d or d.startswith(p.rstrip("/") + "/") for d in _config_dirs())
 
 
 def _settings_file() -> Path:
@@ -139,15 +177,11 @@ VERDICT_SCHEMA = {
 }
 
 
-def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: list[str] | None = None,
-                  verdict: bool = False, max_budget_usd: float | None = None) -> list[str]:
-    exe = which("claude")
-    if not exe:
-        raise WorkerError("`claude` no está en PATH")
-    # El encargo va por stdin (run_worker), nunca por argv: limite de 32767 de CreateProcess en Windows y
-    # visibilidad en la lista de procesos. `prompt` se conserva en la firma por compatibilidad.
-    cmd = [exe, "-p", "--model", model, "--output-format", "json", "--dangerously-skip-permissions",
-           "--append-system-prompt", AUTONOMY_PROMPT, "--settings", str(_settings_file())]
+def claude_args(model: str, max_turns: int | None, extra_dirs: list[str] | None = None, verdict: bool = False,
+                max_budget_usd: float | None = None) -> list[str]:
+    """Flags for `claude -p` (no executable, no --settings): shared by host and isolated workers."""
+    cmd = ["-p", "--model", model, "--output-format", "json", "--dangerously-skip-permissions",
+           "--append-system-prompt", AUTONOMY_PROMPT]
     if max_turns:
         cmd += ["--max-turns", str(max_turns)]
     if verdict:
@@ -157,6 +191,16 @@ def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: li
     for d in extra_dirs or []:
         cmd += ["--add-dir", d]
     return cmd
+
+
+def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: list[str] | None = None,
+                  verdict: bool = False, max_budget_usd: float | None = None) -> list[str]:
+    exe = which("claude")
+    if not exe:
+        raise WorkerError("`claude` no está en PATH")
+    # El encargo va por stdin (run_worker), nunca por argv: limite de 32767 de CreateProcess en Windows y
+    # visibilidad en la lista de procesos. `prompt` se conserva en la firma por compatibilidad.
+    return [exe, *claude_args(model, max_turns, extra_dirs, verdict, max_budget_usd), "--settings", str(_settings_file())]
 
 
 def worker_env(base: dict) -> dict:
@@ -182,7 +226,8 @@ def kill_tree(pid: int) -> None:
         pass
 
 
-def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int) -> tuple[int, str, str]:
+def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int,
+         on_timeout=None) -> tuple[int, str, str]:
     try:
         p = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
@@ -192,24 +237,63 @@ def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int) -> tup
     try:
         out, err = p.communicate(input=prompt, timeout=timeout)
         return p.returncode, out or "", err or ""
-    except subprocess.TimeoutExpired:
+    except BaseException as e:  # timeout, Ctrl+C or a crash: never leave the sandbox (or wsl.exe) running
+        if on_timeout:  # the sandbox (container) outlives its client process: stop it first
+            try:
+                on_timeout()
+            except Exception:
+                pass
         kill_tree(p.pid)
         try:
             p.communicate(timeout=30)
         except Exception:
             pass
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
         return 124, "", f"TIMEOUT tras {timeout}s (arbol de procesos terminado)"
+
+
+def _report(path: Path, text: str, cwd: Path, isolation: str, rec: dict) -> None:
+    """Task-dir report: never through a symlink after an isolated run (the sandbox controlled the repo); a failed
+    write never loses the (paid) result."""
+    try:
+        safe_write(path, text, root=_root_of(path, cwd), refuse_links=isolation != "none")
+    except OSError as e:
+        rec.setdefault("report_errors", []).append(f"{path.name}: {e}")
+        print(f"aviso: no se escribió {path.name}: {e}", file=sys.stderr)
+
+
+def _root_of(path: Path, cwd: Path) -> Path | None:
+    """The repo root that bounds the symlink check, when `path` lives inside it."""
+    try:
+        Path(path).resolve().relative_to(Path(cwd).resolve())
+        return Path(cwd)
+    except ValueError:
+        return None
 
 
 def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int | None = None,
                timeout: int = 3600, task_dir: Path | None = None, label: str = "worker", verdict: bool = False,
-               max_budget_usd: float | None = None) -> dict:
+               max_budget_usd: float | None = None, isolation: str = "none", wsl_distro: str | None = None) -> dict:
     mid = resolve_model(model)
     label = re.sub(r"[^\w-]", "_", label or "") or "worker"  # used in file names inside the task dir
-    cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
-    env = worker_env(os.environ)
     start = time.time()
-    code, out, err = _run(cmd, cwd, env, prompt, timeout)
+    alerts: list[str] = []
+    if isolation == "none":
+        cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
+        code, out, err = _run(cmd, cwd, worker_env(os.environ), prompt, timeout)
+    else:
+        from . import isolation as iso
+        args = claude_args(mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
+        try:
+            pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro,
+                          task=task_dir.name if task_dir else None)
+        except iso.IsolationError as e:
+            raise WorkerError(str(e)) from e
+        try:  # host deadline a bit past the in-sandbox `timeout`; _run stops the sandbox on timeout/Ctrl+C/crash
+            code, out, err = _run(pl.argv, pl.cwd, pl.env, prompt, timeout + 90, on_timeout=pl.on_timeout)
+        finally:
+            alerts = pl.cleanup() or []
     secs = round(time.time() - start, 1)
     parsed: dict = {}
     try:
@@ -223,24 +307,28 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
     rec = {"at": now_iso(), "cwd": str(cwd), "label": label, "model": mid, "exit_code": code,
            "is_error": bool(parsed.get("is_error")) or code != 0, "seconds": secs,
            "cost_usd": parsed.get("total_cost_usd"), "turns": parsed.get("num_turns"),
-           "session_id": parsed.get("session_id"), "prompt": redact(prompt[:300]),
+           "session_id": parsed.get("session_id"), "prompt": redact(prompt[:300]), "isolation": isolation,
            "task": (m.group(0) if task_dir and (m := re.match(r"TASK-\d+", task_dir.name)) else None)}
+    if alerts:
+        rec["sandbox_alerts"] = alerts
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with WORKERS_LOG.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     if task_dir:
         n = len(list(task_dir.glob("claude-*.md"))) + 1
-        (task_dir / f"claude-{n:02d}-{label}.md").write_text(
-            f"# Worker Claude · {label}\n\n- modelo: `{mid}`\n- exit: {code} · {secs}s · turnos {rec['turns']} · "
-            f"costo {rec['cost_usd']}\n- sesión: `{rec['session_id']}`\n\n## Encargo\n\n{redact(prompt)}\n\n## Resultado\n\n{result_text}\n",
-            encoding="utf-8")
+        _report(task_dir / f"claude-{n:02d}-{label}.md",
+                   f"# Worker Claude · {label}\n\n- modelo: `{mid}`\n- exit: {code} · {secs}s · turnos {rec['turns']} · "
+                   f"costo {rec['cost_usd']}\n- sesión: `{rec['session_id']}`\n\n## Encargo\n\n{redact(prompt)}\n\n"
+                f"## Resultado\n\n{result_text}\n"
+                + ("\n## Alertas del sandbox (cambios no aplicados)\n\n" + "\n".join(f"- {a}" for a in alerts) + "\n"
+                   if alerts else ""), cwd, isolation, rec)
     rec["result"] = result_text
     if verdict:
         v = structured.get("verdict") if isinstance(structured, dict) else None
         rec["verdict"] = v if v in ("PASS", "FAIL") else None
         if task_dir and isinstance(structured, dict):
-            (task_dir / f"verdict-{label}.json").write_text(redact(json.dumps(structured, ensure_ascii=False, indent=2)),
-                                                          encoding="utf-8")
+            _report(task_dir / f"verdict-{label}.json", redact(json.dumps(structured, ensure_ascii=False, indent=2)),
+                    cwd, isolation, rec)
         if rec["verdict"] is None:
             rec["is_error"] = True  # sin veredicto válido no hay PASS implícito
     if code != 0 and not parsed:

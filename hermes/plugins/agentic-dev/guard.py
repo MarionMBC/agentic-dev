@@ -47,11 +47,99 @@ RULES: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, rx i
     ("remote-write", r"\bgh\s+(pr\s+(merge|close)|repo\s+(delete|archive|edit)|issue\s+(close|delete)|api\s+[^\n]*-X\s*(DELETE|PUT|PATCH|POST))"),
 ]]
 
-# commands that just print a secret file
-_SECRET_READ = re.compile(r"\b(cat|type|more|less|head|tail|bat|Get-Content|gc|findstr|grep|rg|sed|awk)\b[^\n;&|]*"
-                          r"(^|[\s\\/'\"])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b", re.I)
+# commands that read a secret file. Linear checks only (the hook runs on every tool call; a padded command must not
+# stall it past its timeout):
+# - a read verb anywhere before a secret token in the same segment (catches sudo/env/xargs/$(...) wrappers);
+# - inline interpreter code (-c/-e) naming a secret;
+# - cp/mv-like verbs: a secret as the *source* is a read, as the destination (cp .env.example .env) is setup.
+# Redirect targets, --exclude=… and --env-file=… are dropped first: they write, filter or load, they do not print.
+_ENV_RX = r"\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b"
+_READ_VERBS = (r"cat|type|more|less|head|tail|bat|Get-Content|gc|findstr|grep|egrep|rg|sed|awk|base64|xxd|od|strings|jq|"
+               r"nl|tac|hexdump|sort|uniq|diff|cut|dd|tar|zip|7z|gzip|curl|wget|source|Select-String")
+_READ_VERB = re.compile(rf"\b({_READ_VERBS})\b", re.I)
+_COPYISH_VERB = re.compile(rf"\b({_READ_VERBS}|cd|pushd|cp|mv|rsync|scp|Copy-Item|ln|install)\b", re.I)
+_ENV_TOKEN = re.compile(rf"(^|[\s\\/'\"<=@])({_ENV_RX})", re.I)
+# Claude's OAuth file, or a glob that can expand to it
+_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.cr(ed[\w-]*|e)?[*?\[][^\s'\"]*|"
+                         r"\.c[*?\[][^\s'\"]*edential[^\s'\"]*)", re.I)
+# a Claude config dir under a home (where .credentials.json lives), itself or a glob directly inside it; the
+# project's own .claude/ (commands, settings) and ~/.claude/commands/x.md are fine
+_HOME = r"(~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s'\"]+|/root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"]+)"
+_CFG_TOKEN = re.compile(rf"{_HOME}[\\/]+\.claude[\w-]*([\\/]+[.*?\[][^\s'\"\\/;&|)]*)?[\\/]*(?=$|[\s'\";&|)])",
+                        re.I)
+_INTERP = re.compile(r"\b(python[\d.]*|py|node|perl|ruby|deno|bun)(\.exe)?\b", re.I)
+_INLINE_FLAG = re.compile(r"(^|\s)(-c|-e|--eval|-p|-pe|-ne)\s")
+_SECRET_IN_CODE = re.compile(rf"(^|[^\w.])({_ENV_RX}|\.credentials\.json)", re.I)
+_DUP_FD = re.compile(r"\d*>&\d*-?")
+_REDIRECT = re.compile(r"(\d?>>?|&>>?)\s*[^\s;&|<]+")
+_NOT_A_READ = re.compile(r"--(exclude|env-file)(=|\s+)\S+", re.I)
+_COPY_VERBS = {"cp", "mv", "scp", "rsync", "copy", "copy-item", "move-item", "install", "ln"}
+_WRAPPERS = {"sudo", "doas", "env", "timeout", "nice", "nohup", "xargs", "busybox", "command", "exec", "stdbuf",
+             "time", "ionice"}
+
+
+def _verb_then_token(seg: str, verb: re.Pattern, token: re.Pattern) -> bool:
+    """A verb anywhere before a secret token in the same segment: first verb vs every later token (linear)."""
+    v = verb.search(seg)
+    return bool(v) and token.search(seg, v.end() - 1) is not None
+
+
+def _code_reads_secret(cmd: str) -> bool:
+    """Per line: the first interpreter, its first inline-code flag after it, a secret after that (linear, no cap)."""
+    for line in cmd.split("\n"):
+        m = _INTERP.search(line)
+        f = _INLINE_FLAG.search(line, m.end()) if m else None
+        if f and _SECRET_IN_CODE.search(line, f.end()):
+            return True
+    return False
+
+
+def _tokens(seg: str) -> list[str]:
+    import shlex
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def _unwrap(toks: list[str]) -> list[str]:
+    """sudo -u x env A=1 timeout 5 cp … → cp …"""
+    while toks:
+        verb = re.split(r"[\\/]", toks[0])[-1].lower().removesuffix(".exe")
+        if verb not in _WRAPPERS:
+            break
+        toks = toks[1:]
+        while toks and (toks[0].startswith("-") or "=" in toks[0] or re.fullmatch(r"[\d.]+[smhd]?", toks[0])):
+            toks = toks[1:]
+    return toks
+
+
+def _is_env_name(tok: str) -> bool:
+    return re.fullmatch(_ENV_RX, re.split(r"[\\/]", tok)[-1], re.I) is not None
+
+
+def _secret_read(cmd: str) -> bool:
+    scrub = _NOT_A_READ.sub(" ", _REDIRECT.sub(" ", _DUP_FD.sub(" ", cmd)))
+    if _code_reads_secret(scrub):
+        return True
+    for seg in re.split(r"[\n;&|]+", scrub):
+        if (_verb_then_token(seg, _READ_VERB, _ENV_TOKEN) or _verb_then_token(seg, _COPYISH_VERB, _CRED_TOKEN)
+                or _verb_then_token(seg, _COPYISH_VERB, _CFG_TOKEN)):
+            return True
+        toks = _unwrap(_tokens(seg))
+        if not toks:
+            continue
+        verb = re.split(r"[\\/]", toks[0])[-1].lower().removesuffix(".exe")
+        files = [t for t in toks[1:] if not t.startswith("-")]
+        if verb == "." and any(_is_env_name(t) for t in files):
+            return True  # `. ./.env` is `source .env`
+        if verb in _COPY_VERBS and any(_is_env_name(t) for t in files[:-1]):
+            return True  # a secret as a source (not the destination)
+    return False
+
+
 _SECRET_FILE = re.compile(r"(^|[\\/])(\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?|id_rsa|id_ed25519|.*\.pem|.*\.p12|.*\.pfx|"
-                          r"credentials\.json|service[-_]?account.*\.json|\.npmrc|\.pypirc|auth\.json)$", re.I)
+                          r"\.?credentials\.json|service[-_]?account.*\.json|\.npmrc|\.pypirc|auth\.json)$", re.I)
 
 
 def _allowed() -> set[str]:
@@ -196,7 +284,8 @@ def hard_deny(tool_name: str, args: Optional[Dict[str, Any]]) -> Optional[tuple[
 # ---------------------------------------------------------------- protected files / runner mode
 # Archivos que definen las barreras: ningun worker los modifica (ni por Write/Edit ni por Bash).
 _PROTECTED_ALWAYS = re.compile(
-    r"(hermes[\\/]plugins[\\/]agentic-dev[\\/]guard\.py|\.agentic-dev[\\/](policy\.json|claude-worker-settings\.json|audit\.log)|"
+    r"(hermes[\\/]plugins[\\/]agentic-dev[\\/]guard\.py|\.agentic-dev[\\/](policy\.json|claude-worker-settings[\w-]*\.json|audit\.log|isolation[\\/])|"
+    r"worker-settings\.json|"
     r"agentic_dev[\\/]claude_worker\.py)", re.I)
 # Modo runner (AGENTIC_DEV_RUNNER=1, lo fija el runner de automejora de un repo): ademas el runner y la
 # configuracion de Claude Code / agentic-dev.
@@ -356,7 +445,7 @@ def classify(tool_name: str, args: Optional[Dict[str, Any]]) -> Optional[tuple[s
     args = args or {}
     if tool_name in ("terminal", "process_manage", "execute_code"):
         cmd = str(args.get("command") or args.get("code") or args.get("cmd") or "")
-        if _SECRET_READ.search(cmd):
+        if _secret_read(cmd):
             return "read-secrets", cmd[:200]
         for cat, rx in RULES:
             m = rx.search(cmd)

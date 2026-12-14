@@ -11,12 +11,12 @@ from pathlib import Path
 from . import __version__
 import re
 
-from . import (artifacts, claude_worker, gates, knowledge, panel, quality, scaffold, security, skills_select, taskstate,
-               visual, youtrack)
+from . import (artifacts, claude_worker, gates, isolation, knowledge, panel, quality, scaffold, security, skills_select,
+               taskstate, visual, youtrack)
 from .discover import discover
 from .dockerize import plan_docker
 from .hermes_setup import doctor, install_global, set_autonomy, trust_project
-from .util import find_root
+from .util import find_root, safe_write
 
 GLOBAL_KNOWLEDGE = Path.home() / ".agentic-dev" / "knowledge"
 
@@ -545,17 +545,40 @@ def _security_review_prompt(base: str) -> str:
             f"y `git diff` (sin commitear). Solo lectura: no modifiques archivos.\n\n{body.strip()}")
 
 
+def _worker_isolation(root: Path, flag: str | None = None) -> tuple[str, str | None]:
+    """(mode, wsl distro) for a headless worker: flag > env > .agent/config.json `workers`."""
+    try:
+        wcfg = gates.load_config(root).get("workers") or {}
+        if not isinstance(wcfg, dict):
+            raise ValueError("`workers` debe ser un objeto")
+    except (ValueError, AttributeError, OSError) as e:  # JSON/Unicode errors are ValueError
+        if flag:  # an explicit --isolation does not need the config
+            wcfg = {}
+        else:
+            raise isolation.IsolationError(f".agent/config.json inválido: {e}") from e
+    return (isolation.resolve_mode(flag, wcfg),
+            os.environ.get("AGENTIC_DEV_WSL_DISTRO") or wcfg.get("wsl_distro"))
+
+
 def cmd_security_ai(root: Path, a) -> int:
     st = taskstate.load(root, a.task) if a.task else {}
     base = st.get("branch_base") or st.get("git_base") or _integration_branch(root)
     td = _task_dir(root, a.task)
-    rec = claude_worker.run_worker(_security_review_prompt(base), root, model=a.model or "opus", task_dir=td,
-                                   label="security-review", timeout=2400)
+    try:
+        mode, distro = _worker_isolation(root)
+        rec = claude_worker.run_worker(_security_review_prompt(base), root, model=a.model or "opus", task_dir=td,
+                                       label="security-review", timeout=2400, isolation=mode, wsl_distro=distro)
+    except (claude_worker.WorkerError, isolation.IsolationError) as e:
+        print(f"✗ {e}")
+        return 1
     dst = td or root / ".agent" / "reports"
     dst.mkdir(parents=True, exist_ok=True)
     f = dst / ("security-ai.md" if td else "security-ai-latest.md")
-    f.write_text(f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n{rec['result']}\n",
-                 encoding="utf-8")
+    try:
+        safe_write(f, f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n"
+                   f"{rec['result']}\n", root=root, refuse_links=mode != "none")
+    except OSError as e:  # the (paid) result still reaches the terminal
+        print(f"aviso: no se escribió {f.name}: {e}")
     print(rec["result"][-4000:])
     print(f"→ {f}")
     return 1 if rec["is_error"] else 0
@@ -566,14 +589,18 @@ def cmd_claude(a) -> int:
     prompt = a.prompt if a.prompt != "-" else sys.stdin.read()
     try:
         td = _task_dir(root, a.task) if a.task else None
+        mode, distro = _worker_isolation(root, a.isolation)
         rec = claude_worker.run_worker(prompt, root, model=a.model, max_turns=a.max_turns, timeout=a.timeout,
-                                       task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd)
-    except (claude_worker.WorkerError, taskstate.TransitionError) as e:
+                                       task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd,
+                                       isolation=mode, wsl_distro=distro)
+    except (claude_worker.WorkerError, taskstate.TransitionError, isolation.IsolationError) as e:
         print(f"✗ {e}")
         return 1
     _panel_refresh(root)
     print(rec["result"])
-    print(f"\n— worker {rec['label']} · {rec['model']} · exit {rec['exit_code']} · {rec['seconds']}s · turnos {rec['turns']}"
+    print(f"\n— worker {rec['label']} · {rec['model']}"
+          + (f" · aislado en {rec['isolation']}" if rec.get("isolation", "none") != "none" else "")
+          + f" · exit {rec['exit_code']} · {rec['seconds']}s · turnos {rec['turns']}"
           + (f" · ${rec['cost_usd']:.2f}" if rec.get("cost_usd") else "")
           + (f" · veredicto {rec.get('verdict') or 'INVÁLIDO'}" if a.verdict else "")
           + (f"\n{rec.get('stderr')}" if rec.get("stderr") else ""))
@@ -992,6 +1019,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="salida estructurada {verdict PASS|FAIL, summary, findings[]} validada por JSON Schema; "
                         "guarda verdict-<label>.json en la tarea; exit 3 = FAIL")
     p.add_argument("--max-budget-usd", type=float, help="tope de gasto del worker (claude --max-budget-usd)")
+    p.add_argument("--isolation", choices=("none", "docker", "wsl"),
+                   help="correr el worker aislado: contenedor Docker (solo ve el repo) o distro WSL2 "
+                        "(defecto: AGENTIC_DEV_WORKER_ISOLATION o workers.isolation, si no none)")
     p.set_defaults(fn=cmd_claude)
 
     sp.add_parser("claude-hook", help="(interno) hook PreToolUse de los workers Claude").set_defaults(fn=cmd_claude_hook)

@@ -189,8 +189,13 @@ def test_entry_without_identity_is_refused(repo, monkeypatch):
     """A hand-edited state.json entry skips `add`: teardown validates it again and never acts blind."""
     tid = _task(repo)
     st = taskstate.load(repo, tid)
-    st["temp_envs"] = [{"kind": "process", "ref": "-1"}, {"kind": "container", "ref": "x"}, {"kind": "bogus", "ref": "x"}]
+    st["temp_envs"] = [{"kind": "process", "ref": "-1"}, {"kind": "container", "ref": "pg-t008"},
+                       {"kind": "bogus", "ref": "x"}, {"kind": "dir", "ref": "C:\\x\x00bad"}]
     taskstate.save(repo, st)
+    fake = FakeDocker()
+    monkeypatch.setattr(cleanup, "which", lambda n: n)
+    monkeypatch.setattr(cleanup, "_run", fake)
+    monkeypatch.setattr(cleanup, "_stdout", fake)
     monkeypatch.setattr(cleanup.os, "kill", lambda *a: pytest.fail("killed"))
     assert all(x.startswith("✗") for x in cleanup.clean_task(repo, tid))
     with pytest.raises(cleanup.CleanupError):
@@ -464,7 +469,7 @@ def test_process_tree_is_killed(repo):
         subprocess.run(["taskkill", "/F", "/PID", str(child)], capture_output=True)
 
 
-def test_compose_recreated_by_a_later_up_is_still_the_same_project(repo, monkeypatch):
+def test_compose_recreated_needs_registering_again(repo, monkeypatch):
     tid = _task(repo)
     fake = FakeDocker()
     monkeypatch.setattr(cleanup, "which", lambda n: n)
@@ -472,6 +477,9 @@ def test_compose_recreated_by_a_later_up_is_still_the_same_project(repo, monkeyp
     monkeypatch.setattr(cleanup, "_stdout", fake)
     cleanup.add(repo, tid, "compose", "t008")
     fake.ids["compose:t008"] = "x7 /w/t008\ny8 /w/t008"  # `up` recreated every container, same working dir
+    assert cleanup.clean_task(repo, tid)[0].startswith("✗")  # could be the user's own `up` there: not touched
+    assert not any(c[1] == "compose" for c in fake.calls)
+    cleanup.add(repo, tid, "compose", "t008")  # the agent registers again after its `up`: identity refreshed
     assert cleanup.clean_task(repo, tid)[0].startswith("✓")
     assert ["docker", "compose", "-p", "t008", "down", "--remove-orphans"] in fake.calls
 
@@ -539,3 +547,48 @@ def test_isolation_orphan_needs_a_day_even_past_its_deadline(tmp_path):
     t = time.time() - 2 * 86400
     os.utime(d, (t, t))
     assert isolation.stale_entries(tmp_path) == []  # a rescued sandbox copy lives as long as a quarantine entry
+
+
+def test_session_ancestors_are_refused_and_children_born_later_die(repo):
+    import sys
+    tid = _task(repo)
+    for pid in cleanup._ancestors(os.getpid()) - {os.getpid()}:
+        with pytest.raises(cleanup.CleanupError):
+            cleanup.add(repo, tid, "process", str(pid))
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        start = cleanup._proc_start(p.pid)
+        assert p.pid in cleanup._descendants(os.getpid(), cleanup._proc_start(os.getpid()))
+        assert p.pid not in cleanup._descendants(os.getpid(), str(int(start) + 10 ** 9))  # born "before": a stranger
+    finally:
+        p.kill()
+
+
+def test_gone_resource_without_identity_counts_as_removed(repo, tmp_path):
+    tid = _task(repo)
+    st = taskstate.load(repo, tid)
+    st["temp_envs"] = [{"kind": "dir", "ref": str(tmp_path / "never-existed")}]
+    taskstate.save(repo, st)
+    assert cleanup.clean_task(repo, tid)[0].startswith("✓")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="8.3 short names are a Windows feature")
+def test_short_name_is_stored_long_and_removed(repo, tmp_path):
+    import ctypes
+    tid = _task(repo)
+    d = tmp_path / "a-rather-long-directory-name"
+    d.mkdir()
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(d), buf, len(buf))
+    if not n or buf.value == str(d):
+        pytest.skip("8.3 names disabled on this volume")
+    cleanup.add(repo, tid, "dir", buf.value)
+    assert taskstate.load(repo, tid)["temp_envs"][0]["ref"].lower() == str(d).lower()
+    assert cleanup.clean_task(repo, tid)[0].startswith("✓") and not d.exists()
+
+
+def test_windows_temp_root_is_the_users_own(monkeypatch):
+    monkeypatch.setenv("USERPROFILE", "C:\\Somewhere\\Else")
+    monkeypatch.setenv("HOME", "/somewhere/else")
+    roots = [str(x).lower() for x in cleanup._system_temp_roots()]
+    assert not any("windows" in r for r in roots) and not any("somewhere" in r for r in roots)

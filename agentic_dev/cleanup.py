@@ -43,11 +43,31 @@ def _long(path: str) -> str:
     return buf.value if 0 < n < len(buf) else path
 
 
+def _known_local_appdata() -> str | None:
+    """%LOCALAPPDATA% from the shell's known folder, not from an environment variable the caller controls."""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+    fid = GUID(0xF1B32785, 0x6FBA, 0x4FCF, (ctypes.c_ubyte * 8)(0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91))
+    out = ctypes.c_wchar_p()
+    try:
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(out)) != 0:
+            return None
+        return out.value
+    except (OSError, AttributeError):
+        return None
+    finally:
+        if out:
+            ctypes.windll.ole32.CoTaskMemFree(out)
+
+
 def _system_temp_roots() -> list[Path]:
     """Fixed temp roots, not TEMP/TMP/TMPDIR (whoever runs the command controls those)."""
-    if os.name == "nt":
-        cands = [Path(os.path.expanduser("~")) / "AppData" / "Local" / "Temp",
-                 Path(os.environ.get("SystemRoot", "C:\\Windows")) / "Temp"]
+    if os.name == "nt":  # the user's own temp only: SystemRoot\Temp is shared with other local users
+        local = _known_local_appdata()
+        cands = [Path(local) / "Temp"] if local else []
     else:
         cands = [Path("/tmp"), Path("/var/tmp"), Path("/var/folders"), Path("/private/var/folders")]
     home = Path.home().resolve()
@@ -72,8 +92,10 @@ def _is_repo_dir(d: Path, names: list[str]) -> bool:
 
 
 def _has_git(r: Path) -> str | None:
-    n = 0
-    for dirpath, dirnames, filenames in os.walk(r, followlinks=False):
+    n, unreadable = 0, []
+    for dirpath, dirnames, filenames in os.walk(r, followlinks=False, onerror=unreadable.append):
+        if unreadable:
+            return f"hay subcarpetas que no se pueden leer ({unreadable[0]}): no se puede verificar"
         if _is_repo_dir(Path(dirpath), dirnames + filenames):
             return f"contiene un repositorio git ({dirpath})"
         n += len(dirnames) + len(filenames)
@@ -104,6 +126,8 @@ def _unsafe_dir(p: Path, root: Path) -> str | None:
     if not any(base in r.parents for base in allowed_dir_roots(root)):
         roots = ", ".join(str(x) for x in _system_temp_roots())
         return f"solo se registran carpetas dentro del temporal del sistema ({roots}) o de .agent/tmp del repo"
+    if hasattr(os, "getuid") and r.exists() and os.lstat(r).st_uid != os.getuid():
+        return "no es del usuario actual"
     home, repo, state = Path.home().resolve(), root.resolve(), STATE_DIR.resolve()
     if r == Path(r.anchor) or r == home or r == state or r in home.parents:
         return "es la raíz de una unidad, el home o ~/.agentic-dev"
@@ -139,9 +163,10 @@ def validate(root: Path, kind: str, ref: str) -> None:
         if why:
             raise CleanupError(f"{ref}: {why}")
     elif kind == "process":
-        if not re.fullmatch(r"[0-9]{1,10}", ref) or not 1 < int(ref) <= 0xFFFFFFFF \
-                or int(ref) in (os.getpid(), os.getppid()):
-            raise CleanupError("process: PID numérico (ni 0, ni 1, ni el propio)")
+        if not re.fullmatch(r"[0-9]{1,10}", ref) or not 1 < int(ref) <= 0xFFFFFFFF:
+            raise CleanupError("process: PID numérico (ni 0, ni 1)")
+        if int(ref) in _ancestors(os.getpid()):
+            raise CleanupError("process: es esta sesión o uno de sus procesos padre (shell, agente)")
     elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]*", ref):
         raise CleanupError(f"{kind}: nombre docker inválido {ref!r}")
 
@@ -182,6 +207,87 @@ def _proc_start(pid: int) -> str | None:
             return None
     code, out = _stdout(["ps", "-o", "lstart=", "-p", str(pid)], 30)
     return out.strip() if code == 0 and out.strip() else None
+
+
+def _process_table() -> dict[int, int]:
+    """pid -> parent pid of every process."""
+    table: dict[int, int] = {}
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class PE(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return table
+        try:
+            e = PE()
+            e.dwSize = ctypes.sizeof(PE)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                table[e.th32ProcessID] = e.th32ParentProcessID
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(snap)
+        return table
+    if Path("/proc/self/stat").exists():
+        for d in Path("/proc").iterdir():
+            if d.name.isdigit():
+                try:
+                    table[int(d.name)] = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                except (OSError, IndexError, ValueError):
+                    pass
+        return table
+    code, out = _stdout(["ps", "-A", "-o", "pid=,ppid="], 30)
+    for line in out.splitlines() if code == 0 else []:
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = int(parts[1])
+    return table
+
+
+def _ancestors(pid: int) -> set[int]:
+    table, out = _process_table(), {pid}
+    for _ in range(64):
+        pid = table.get(pid, 0)
+        if pid <= 0 or pid in out:
+            break
+        out.add(pid)
+    return out
+
+
+def _start_key(start: str | None) -> int | None:
+    return int(start) if start and start.isdigit() else None
+
+
+def _descendants(pid: int, start: str) -> list[int]:
+    """Children, grandchildren…, deepest first, born after `pid` (a reused PPID does not make a stranger a child)."""
+    table = _process_table()
+    base = _start_key(start)
+    out, frontier = [], [pid]
+    while frontier:
+        nxt = []
+        for parent in frontier:
+            for child, ppid in table.items():
+                if ppid != parent or child == parent or child in out:
+                    continue
+                born = _start_key(_proc_start(child))
+                if base is not None and (born is None or born < base):
+                    continue
+                out.append(child)
+                nxt.append(child)
+        frontier = nxt
+    return out[::-1]
 
 
 def _stdout(args: list[str], timeout: int = 60) -> tuple[int, str]:
@@ -232,12 +338,14 @@ def _identity(kind: str, ref: str) -> str | None:
 def _same(kind: str, now: str, then: str) -> bool:
     if kind != "compose":
         return now == then
-    wd_now, _, ids_now = now.partition("|")
-    wd_then, _, ids_then = then.partition("|")
-    return bool(wd_now and wd_now == wd_then) or not set(ids_now.split(",")).isdisjoint(ids_then.split(","))
+    ids_now = now.partition("|")[2]
+    ids_then = then.partition("|")[2]
+    return not set(ids_now.split(",")).isdisjoint(ids_then.split(","))  # the user's own `up` in that dir: other ids
 
 
 def add(root: Path, task_id: str, kind: str, ref: str, keep: bool = False, note: str = "") -> dict:
+    if kind in ("dir", "worktree") and Path(ref).is_absolute() and not ref.startswith(("\\\\", "//")):
+        ref = _long(os.path.abspath(ref))  # 8.3 short names (C:\\Users\\RUNNER~1) stored expanded
     validate(root, kind, ref)
     ident = _identity(kind, ref)
     if not ident:
@@ -268,7 +376,7 @@ def _gone(out: str) -> bool:
 
 def _remove_dir(p: Path) -> bool:
     """Last look right before rmtree: no link at the path or on the way to it."""
-    if is_link_like(p) or os.path.normcase(str(p.resolve())) != os.path.normcase(os.path.abspath(p)):
+    if is_link_like(p) or os.path.normcase(str(p.resolve())) != os.path.normcase(_long(os.path.abspath(p))):
         return False
     from .isolation import _remove
     return _remove(p)
@@ -284,8 +392,6 @@ def teardown(root: Path, kind: str, ref: str, identity: str | None = None) -> st
             validate(root, kind, ref)
         except CleanupError as ex:
             return str(ex)
-    if not identity:
-        return "sin identidad registrada: no se puede comprobar que sea el mismo (borrarlo a mano)"
     if kind in ("dir", "worktree") and not Path(ref).exists() and not is_link_like(Path(ref)):
         if kind == "worktree":
             _run([which("git") or "git", "-C", str(root), "worktree", "prune"])
@@ -296,6 +402,8 @@ def teardown(root: Path, kind: str, ref: str, identity: str | None = None) -> st
         return str(ex)
     if now is None:
         return None  # already gone
+    if not identity:
+        return "sin identidad registrada: no se puede comprobar que sea el mismo (borrarlo a mano)"
     if not _same(kind, now, identity):
         return "ya es otro recurso con el mismo nombre/ruta/PID (recreado o ajeno): no se toca"
     if kind == "dir":
@@ -310,20 +418,17 @@ def teardown(root: Path, kind: str, ref: str, identity: str | None = None) -> st
         return None if code == 0 else out[-300:]
     if kind == "process":  # the whole tree: `npm run dev` leaves its node child otherwise
         pid = int(ref)
-        if os.name == "nt":
-            code, out = _run(["taskkill", "/T", "/F", "/PID", ref], 60)
-            if not (code == 0 or _gone(out) or code == 128):
-                return out[-300:]
-        else:
+        mine = _ancestors(os.getpid())
+        for target in [*_descendants(pid, identity), pid]:
+            if target in mine:
+                continue
             try:
-                if os.getpgid(pid) == pid and pid != os.getpgid(0):
-                    os.killpg(pid, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return None
+                os.kill(target, signal.SIGTERM)  # TerminateProcess on Windows
+            except (ProcessLookupError, PermissionError):
+                pass
             except OSError as e:
-                return str(e)
+                if getattr(e, "winerror", None) not in (5, 87) and target == pid:  # denied / no such process
+                    return str(e)
         for _ in range(25):  # confirm it is gone, not just signalled
             if _proc_start(pid) != identity:
                 return None
@@ -359,7 +464,10 @@ def clean_task(root: Path, task_id: str, include_keep: bool = False) -> list[str
     for e in st.get("temp_envs", []):
         if e.get("cleaned_at") or (e.get("keep") and not include_keep):
             continue
-        err = teardown(root, e["kind"], e["ref"], e.get("identity"))
+        try:
+            err = teardown(root, e["kind"], e["ref"], e.get("identity"))
+        except (OSError, ValueError) as ex:  # a malformed entry never stops the rest from being saved
+            err = f"{type(ex).__name__}: {ex}"
         if err:
             e["error"] = err
             lines.append(f"✗ {e['kind']} {e['ref']}: {err}")
@@ -514,7 +622,8 @@ def sweep(root: Path | None, apply: bool) -> list[str]:
         act(f"cuarentena vencida {d}{lost}", lambda d=d: _remove(d, tries=1))
     from .isolation import remove_entry, stale_entries
     for d in stale_entries(STATE_DIR / "isolation", 24 * 3600, at_least=True):
-        act(f"carpeta huérfana de un worker aislado {d}", lambda d=d: remove_entry(d))
+        lost = " (con trabajo de un worker que no se pudo traer)" if (d / ".keep").exists() else ""
+        act(f"carpeta huérfana de un worker aislado {d}{lost}", lambda d=d: remove_entry(d))
     docker = which("docker")
     for img in old_worker_images():
         act(f"imagen vieja del worker {img}", lambda img=img: _run([docker, "image", "rm", img])[0] == 0)

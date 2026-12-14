@@ -706,10 +706,10 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
                 kept = work / "tree"
             from .cleanup import _policy_days
             alerts = [f"no se pudieron traer los cambios del sandbox ({type(e).__name__}: {e}); la copia quedó en {kept}"
-                      + (f" (se borra en {_policy_days()} días: rescatarla antes)" if kept.parent == qdir else "")]
+                      + f" (se borra en {_policy_days()} días: rescatarla antes)"]
         for a in alerts:
             print(f"ALERTA sandbox: {a}", file=sys.stderr)
-        if alerts and alerts[0].endswith(f"la copia quedó en {work / 'tree'}"):
+        if alerts and f"la copia quedó en {work / 'tree'} " in alerts[0]:
             # the move failed: the copy is still in the work dir, kept as long as a quarantine entry
             try:
                 (work / ".keep").write_text("sandbox-tree", encoding="utf-8")

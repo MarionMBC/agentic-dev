@@ -921,7 +921,9 @@ def cmd_costs(a) -> int:
 
 
 def _interactive() -> bool:
-    """A human at a console. On Windows `< NUL` / DEVNULL is a character device and passes isatty(): ask the console."""
+    """A human at a console. On Windows `< NUL` / DEVNULL is a character device and passes isatty(): ask the console.
+    Heuristic (a pty or `start cmd /c` also has a console): an agent can delete by other means anyway; the point is
+    that the documented commands do not delete in guarded mode without the user."""
     if sys.stdin is None or not sys.stdin.isatty():
         return False
     if os.name != "nt":

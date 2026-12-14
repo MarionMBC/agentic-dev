@@ -26,4 +26,6 @@ FAIL si hay un hallazgo explotable (`blocker`/`major`) introducido o empeorado p
 ## No dejar basura
 Scripts, PoCs, fuzzers y copias de prueba van en el scratchpad o en un directorio temporal (`tempfile.mkdtemp()` sin
 `dir=` relativo, nunca con el repo como cwd de destino). Al terminar, borra lo que creaste y dilo en el informe; deja
-solo los scripts que el informe cita como evidencia, con su ruta absoluta.
+solo los scripts que el informe cita como evidencia, con su ruta absoluta. Contenedores, bases o servidores que
+levantes para probar: nombre con prefijo propio (`rv-<tarea>-…`) y bajados antes de terminar; nunca toques los que no
+creaste.

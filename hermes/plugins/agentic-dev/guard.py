@@ -105,18 +105,34 @@ HARD_DENY: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, 
                     r"Remove-Item\b[^\n;|]*(^|[\s/\\'\"])\.git(/|\\)?(['\"\s]|$))"),
 ]]
 
-_RM_TARGETS = re.compile(r"\b(?:rm\s+-[a-z]*r[a-z]*|Remove-Item\b[^\n;|]*?-Recurse|rmdir\s+/s|rd\s+/s)\s+(.+)", re.I)
+_SEGMENT_SPLIT = re.compile(r"[;&|\n]+")
+
+
+def _delete_targets(cmd: str) -> list[str]:
+    """Targets of every recursive delete in the chain, one shell segment at a time (`a; b && c`): rm with -r/-R/
+    --recursive in any flag position, Remove-Item with -Recurse anywhere (positional, -Path, -LiteralPath), rd/rmdir /s."""
+    out = []
+    for seg in _SEGMENT_SPLIT.split(cmd):
+        toks = [t.strip("'\"") for t in seg.split()]
+        while toks and toks[0].lower() in ("sudo", "command", "builtin", "exec"):
+            toks = toks[1:]
+        if not toks:
+            continue
+        verb, args = toks[0].lower().rsplit("/", 1)[-1], toks[1:]
+        if verb == "rm":
+            flags = [a for a in args if a.startswith("-")]
+            if any(f == "--recursive" or (not f.startswith("--") and re.search(r"[rR]", f[1:])) for f in flags):
+                out += [a for a in args if a and not a.startswith("-")]
+        elif verb in ("remove-item", "ri", "del", "erase", "rmdir", "rd"):
+            low = [a.lower() for a in args]
+            if any(a.startswith("-rec") or a == "/s" for a in low):
+                out += [a for a in args if a and not a.startswith("-") and not (a.startswith("/") and len(a) <= 3)]
+    return out
 
 
 def _deletes_repo_root(cmd: str) -> Optional[str]:
     """True when a recursive delete targets a directory that is (or contains at top level) a git repo."""
-    m = _RM_TARGETS.search(cmd)
-    if not m:
-        return None
-    for raw in re.split(r"[\s;&|]+", m.group(1)):
-        t = raw.strip("'\"")
-        if not t or t.startswith("-"):
-            continue
+    for t in _delete_targets(cmd):
         p = os.path.expanduser(t)
         try:
             if os.path.isdir(os.path.join(p, ".git")) or os.path.abspath(p) in (os.path.abspath(os.sep), os.path.expanduser("~")):

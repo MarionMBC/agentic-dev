@@ -11,6 +11,8 @@ import tomllib
 from collections import Counter
 from pathlib import Path
 
+from . import quality
+
 SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "env", "__pycache__", "dist", "build", "out",
     ".next", ".nuxt", ".dart_tool", ".gradle", "target", "bin", "obj", ".idea", ".vscode",
@@ -319,6 +321,27 @@ def discover(root: str | Path) -> dict:
     ]:
         if list(root.glob(pattern)):
             _add(stack, cat, label)
+
+    # ---- V2.1 quality: structural rules, mutation testing, Flutter e2e ------------------
+    if (root / "sgconfig.yml").exists():
+        res["commands"].setdefault("structural", quality.ast_grep_cmd())
+    js_deps = {**root_pkg.get("dependencies", {}), **root_pkg.get("devDependencies", {})} if root_pkg else {}
+    stryker_cfg = list(root.glob("stryker.conf.*")) + list(root.glob(".stryker.conf.*")) + list(root.glob("stryker.config.*"))
+    if "@stryker-mutator/core" in js_deps or stryker_cfg:
+        runner = "npx stryker" if "@stryker-mutator/core" in js_deps else f"npx -y -p @stryker-mutator/core@{quality.STRYKER_PIN} stryker"
+        res["commands"].setdefault("mutation", f"{runner} run --mutate {{files_csv}} --reporters json,clear-text")
+    elif "mutmut" in py_deps or (pyproject.exists() and "[tool.mutmut]" in pyproject.read_text(encoding="utf-8", errors="ignore")):
+        res["commands"].setdefault("mutation", "mutmut run {modules} && mutmut export-cicd-stats")
+    if (root / "pubspec.yaml").exists():
+        body = (root / "pubspec.yaml").read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"^\s+patrol\s*:", body, re.M):
+            res["commands"].setdefault("e2e", "patrol test")
+            _add(stack, "test", "Patrol")
+        elif (root / ".maestro").is_dir():
+            res["commands"].setdefault("e2e", "maestro test .maestro")
+            _add(stack, "test", "Maestro")
+        elif (root / "integration_test").is_dir():
+            res["commands"].setdefault("e2e", "flutter test integration_test")
 
     # ---- CI / Docker / env ------------------------------------------------------------
     if (root / ".github" / "workflows").is_dir():

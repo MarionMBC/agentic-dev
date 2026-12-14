@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.1.0 — 2026-12-13
+
+### Calidad (TASK-004)
+- **Reglas estructurales ast-grep**: `agentic-dev rules init` crea `sgconfig.yml` + `.agent/rules/<lenguaje>.yml`
+  (Python, TypeScript, TSX, JavaScript) contra errores típicos de agentes: `.only` olvidado, catch vacío,
+  `except … pass`, `shell=True`, `verify=False`, `eval`/`exec`/`new Function`, `@ts-ignore`, `dangerouslySetInnerHTML`.
+  Gate `structural` (`ast-grep scan`, `@ast-grep/cli@0.51.3` vía npx si no está instalado). No pisa reglas existentes.
+- **Mutation testing solo sobre lo cambiado**: gate `mutation` con `{files}`, `{files_csv}` (Stryker `--mutate`) y
+  `{modules}` (mutmut 3) reemplazados por los archivos fuente cambiados contra la base de la tarea (sin tests); sin
+  cambios = skipped. Lee el score de Stryker (`reports/mutation/mutation.json`) y mutmut
+  (`mutants/mutmut-cicd-stats.json`), ignorando reportes viejos. `quality.mutation` report | strict
+  (`quality.mutation_min_score`, 60). Discovery lo propone si hay Stryker o mutmut. `gates --base ref`.
+- **Lighthouse en VISUAL_QA**: `visual --lighthouse report|strict` (lighthouse 13.7.0 con el Chromium de Playwright,
+  mobile y desktop según viewport, una corrida por ruta y factor de forma). Columna P/A/BP/SEO en `visual.md`;
+  `strict` falla por debajo de `visual.lighthouse_min`.
+- **e2e Flutter**: discovery propone `patrol test`, `maestro test .maestro` o `flutter test integration_test`.
+- **Rutas seguras en los comandos**: las rutas cambiadas se leen sin escapar (`core.quotePath=false -z`, nombres con
+  tildes incluidos), van siempre entre comillas y se insertan en una sola pasada. Un archivo de código cuyo nombre trae
+  metacaracteres de shell (`& | ^ % ! < > " \` ;`) hace **fallar** el gate (no se verificó: no cuenta como passed); `$`,
+  `#`, `'` y `()[]{}` (rutas de Remix/TanStack) se pasan literales. Un placeholder entre comillas en el comando
+  configurado también falla. Base inválida: se intenta `origin/<base>` y si no existe se informa.
+- Lighthouse corre sin shell (`node npx-cli.js`), borra el reporte anterior antes de correr, trata exit ≠ 0 como error
+  y mata el árbol de procesos al vencer el timeout. Reportes con hash de la ruta en el nombre.
+- El gate `mutation` borra los reportes previos antes de correr; `mutants/`, `.stryker-tmp/` y `reports/mutation/`
+  nunca cuentan como código de la tarea.
+
+### Corregido
+- Guard: la detección de borrado de repo miraba todo el resto del comando después de `rm -r…` (`rm -rf build; git add .`
+  dentro de un repo se leía como borrar `.`). Ahora analiza cada segmento de la cadena por separado y reconoce el flag
+  recursivo en cualquier posición (`rm -f -r`, `--recursive`, `Remove-Item <ruta> -Recurse`, `-LiteralPath`, `rd /s`).
+- `rules init` nunca escribe a través de symlinks ni fuera del repo.
+
 ## 2.0.0 — 2026-12-13
 
 V1.0 queda congelada en el tag `v1.0.0` (worktree `~/agentic-dev-v1`, CLI `agentic-dev-v1`, comando Claude Code

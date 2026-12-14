@@ -39,6 +39,13 @@ Estado TEST (y retest tras FIX).
 ## Resultado de gates (copiado de la salida de agentic-dev gates)
 ## No cubierto (y por qué)
 ```
+   - **Mutation testing** (si `commands.mutation` existe): corre solo sobre los archivos cambiados. Cada mutante
+     sobreviviente en una línea que la tarea tocó es un caso sin test: agrega el test que lo mata (asserts sobre el
+     valor exacto, bordes `>=` vs `>`, rama `else`). Registra el score en `tests.md`. No subas el score borrando código.
+   - **Reglas estructurales** (gate `structural`, ast-grep): si un bug de la tarea es un patrón de código (no lógica
+     de negocio), agrega una regla en `.agent/rules/` con un ejemplo que la dispara; así no vuelve.
+   - **Flutter e2e**: `patrol test` / `maestro test .maestro` / `flutter test integration_test` (lo que tenga el repo);
+     sin dispositivo o emulador disponible → «no verificado en dispositivo», nunca «passed».
 6. Resultado: si algún gate falla estando la tarea en TEST, `agentic-dev gates --task` registra el fallo solo (exit 2 = FIX, exit 3 = BLOCKED → parar). No corras el runner de tests a mano en bucle: tras 3 corridas directas el guard lo bloquea. Devuelve PASS/FAIL + primera línea literal del error (sirve de `--signature`).
 
 ## Pitfalls

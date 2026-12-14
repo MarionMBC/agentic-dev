@@ -399,6 +399,36 @@ def test_pretool_guard_unavailable_is_loud(monkeypatch, capsys):
     assert "NO se está aplicando" in capsys.readouterr().err
 
 
+def test_repo_delete_check_only_looks_at_rm_arguments(tmp_path, monkeypatch):
+    """A chain `rm -rf x; git add .` inside a repo used to be read as deleting `.` (the repo): false positive."""
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    g = cc_hooks._guard()
+    rm = "rm -" + "rf"
+    assert g._deletes_repo_root(f"{rm} build; mkdir -p x && git add .") is None
+    assert g._deletes_repo_root(f"{rm} node_modules && {rm} .") == "."
+    assert g._deletes_repo_root(f"echo hi; {rm} {tmp_path.as_posix()}") == tmp_path.as_posix()
+
+
+
+@pytest.mark.parametrize("tpl", ["rm -f -r {r}", "rm --recursive {r}", "rm -R {r}", "sudo rm -fR {r}",
+                                 "/bin/rm -rf {r}", "Remove-Item {r} -Recurse", "Remove-Item -Path {r} -Recurse -Force",
+                                 "Remove-Item -Recurse -LiteralPath '{r}'", "rd /s /q {r}", "echo ok && rm -r -f {r}"])
+def test_repo_delete_recognized_in_any_flag_position(tmp_path, monkeypatch, tpl):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert cc_hooks._guard()._deletes_repo_root(tpl.format(r="repo")) == "repo"
+
+
+@pytest.mark.parametrize("cmd", ["rm -f repo/x.txt", "rm -rf build; git -C repo add .", "Remove-Item repo/a.txt",
+                                 "rd repo\\empty", "grep -r repo ."])
+def test_non_recursive_or_unrelated_commands_are_not_repo_deletes(tmp_path, monkeypatch, cmd):
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert cc_hooks._guard()._deletes_repo_root(cmd) is None
+
+
 def test_verdict_file_label_sanitized_and_redacted(tmp_path, monkeypatch):
     payload = {"structured_output": {"verdict": "PASS", "summary": "token=ghp_" + "a" * 36, "findings": []}}
     monkeypatch.setattr(claude_worker, "build_command", lambda *a, **k: ["claude"])

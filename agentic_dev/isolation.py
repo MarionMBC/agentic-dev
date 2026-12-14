@@ -334,7 +334,7 @@ def _framework_copy(dst: Path) -> Path:
 def _chmod_retry(func, path, _exc) -> None:
     """rmtree onerror: git objects (and Windows read-only files) need write permission to be removed."""
     try:
-        os.chmod(path, 0o700)
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)  # clears the read-only bit (Windows), owner-only
         func(path)
     except OSError:
         pass

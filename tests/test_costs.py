@@ -66,13 +66,19 @@ def test_ccusage_errors_are_reported(tmp_path, monkeypatch):
 
 
 def test_profiles_discovered_from_home(tmp_path, monkeypatch):
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    for var in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR", "AGENTIC_DEV_COSTS_DIRS"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(costs.Path, "home", lambda: tmp_path)
     a, b = _profile(tmp_path, ".claude"), _profile(tmp_path, ".claude-otros")
     (tmp_path / ".claude-empty").mkdir()  # no transcripts: not a profile
     assert costs.claude_config_dirs() == [a, b]
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", f"{a}, {b}")
-    assert costs.claude_config_dirs() == [a, b]
+    # inside Claude Code every child inherits CLAUDE_CONFIG_DIR: it adds a profile, never narrows to it
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(b))
+    workers = _profile(tmp_path / "elsewhere", "workers-profile")
+    monkeypatch.setenv("AGENTIC_DEV_CLAUDE_CONFIG_DIR", str(workers))
+    assert costs.claude_config_dirs() == sorted([a, b, workers])
+    monkeypatch.setenv("AGENTIC_DEV_COSTS_DIRS", str(a))  # explicit, exclusive narrowing
+    assert costs.claude_config_dirs() == [a]
 
 
 def _workers(tmp_path: Path, monkeypatch) -> Path:
@@ -94,7 +100,7 @@ def test_worker_costs_by_task_label_and_window(tmp_path, monkeypatch):
     assert costs.worker_costs()["cost_usd"] == 2.75
 
 
-def _tool_use(cmd: str, cwd: str = "C:/x/repo") -> str:
+def _tool_use(cmd: str, cwd: str = "C:/x/home") -> str:
     return json.dumps({"type": "assistant", "cwd": cwd, "sessionId": "x", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}) + "\n"
 
@@ -110,18 +116,21 @@ def test_task_report_attributes_sessions_by_tool_calls_without_double_counting_w
     prof = _profile(tmp_path, ".claude")
     tdir = tmp_path / "repo" / ".agent" / "artifacts" / "TASK-004-2026-12-13-calidad"
     tdir.mkdir(parents=True)
+    repo = str(tmp_path / "repo")
     proj = prof / "projects" / "C--repo"
-    (proj / "s-task.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004"), encoding="utf-8")
-    (proj / "s-worker.jsonl").write_text(_tool_use("agentic-dev task fail TASK-004"), encoding="utf-8")
-    # only listed the folder (tool result), another repo, another task id prefix: none counts
-    (proj / "s-listing.jsonl").write_text(_tool_use("ls .agent/artifacts") + _tool_result("TASK-004-2026-12-13-calidad repo"), encoding="utf-8")
-    (proj / "s-otherrepo.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004", cwd="C:/x/elsewhere"), encoding="utf-8")
-    (proj / "s-0040.jsonl").write_text(_tool_use("agentic-dev task advance TASK-0040"), encoding="utf-8")
-    sub = proj / "s-other" / "subagents"  # a subagent of s-other worked the task: counts for the parent
+    (proj / "s-task.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004", cwd=repo), encoding="utf-8")
+    (proj / "s-worker.jsonl").write_text(_tool_use("agentic-dev task fail TASK-004", cwd=repo), encoding="utf-8")
+    # only listed the folder (tool result), another repo, a repo name that merely contains ours, TASK-0040: none counts
+    (proj / "s-listing.jsonl").write_text(_tool_use("ls .agent/artifacts", cwd=repo)
+                                          + _tool_result("TASK-004-2026-12-13-calidad"), encoding="utf-8")
+    (proj / "s-otherrepo.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004", cwd=repo + "x"), encoding="utf-8")
+    (proj / "s-substr.jsonl").write_text(_tool_use("cd C:/x/myrepo && agentic-dev task advance TASK-004"), encoding="utf-8")
+    (proj / "s-0040.jsonl").write_text(_tool_use("agentic-dev task advance TASK-0040", cwd=repo), encoding="utf-8")
+    sub = proj / "s-other" / "subagents"  # a subagent of s-other worked the task from home, naming the repo path
     sub.mkdir(parents=True)
-    (sub / "agent-1.jsonl").write_text(_tool_use("git diff # TASK-004 in repo"), encoding="utf-8")
+    (sub / "agent-1.jsonl").write_text(_tool_use("cd C:\\x\\repo && git diff # TASK-004"), encoding="utf-8")
     old = proj / "s-old.jsonl"
-    old.write_text(_tool_use("agentic-dev task advance TASK-004"), encoding="utf-8")
+    old.write_text(_tool_use("agentic-dev task advance TASK-004", cwd=repo), encoding="utf-8")
     t0 = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc).timestamp()
     os.utime(old, (t0, t0))
     rep = costs.task_report("TASK-004", tdir, "2026-12-13T08:00:00-06:00", dirs=[prof])
@@ -179,6 +188,13 @@ def test_otel_never_overrides_manual_telemetry_or_bad_endpoints():
     endpoint_only = {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://mine:4318"}}  # no enable flag, still manual
     with pytest.raises(ValueError, match="a mano"):
         claude_setup.merge_otel(endpoint_only, "http://collector:4318")
+    same = {"env": dict(claude_setup.otel_env("http://collector:4318"))}  # identical, but typed by hand
+    assert claude_setup.merge_otel(same, "http://collector:4318") == [] and claude_setup.OTEL_MARK not in same["env"]
+    assert claude_setup.merge_otel(same, "off") == [] and same["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"] == "1"
+    partial = {"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1"}}  # user's flag kept on `off`, only ours removed
+    claude_setup.merge_otel(partial, "http://[::1]:4318")
+    assert claude_setup.merge_otel(partial, "off") == ["OTel desactivado"]
+    assert partial["env"] == {"CLAUDE_CODE_ENABLE_TELEMETRY": "1"}
     for bad in ("collector:4318", "http://x/;rm", "file:///etc/passwd", "http://x y", "http://x\n"):
         with pytest.raises(ValueError, match="inválido"):
             claude_setup.otel_env(bad)

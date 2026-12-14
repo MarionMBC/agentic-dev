@@ -165,30 +165,36 @@ OTEL_MARK = "AGENTIC_DEV_OTEL"  # set together with the keys below: `--otel off`
 
 def otel_env(endpoint: str) -> dict[str, str]:
     """Claude Code's native OpenTelemetry export (metrics claude_code.cost.usage / token.usage + api_request events)."""
-    if not re.fullmatch(r"https?://[\w.-]+(:\d+)?(/[\w./-]*)?", endpoint):
-        raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta])")
+    if not re.fullmatch(r"https?://([\w.-]+|\[[0-9a-fA-F:]+\])(:\d+)?(/[\w./-]*)?", endpoint):
+        raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta]; IPv6 entre "
+                         "corchetes)")
     return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",
-            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/"),
-            OTEL_MARK: "1"}
+            "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/")}
 
 
 def merge_otel(settings: dict, endpoint: str) -> list[str]:
-    """Set (endpoint) or remove ("off") the OTel env in user settings. Never touches telemetry it did not add."""
+    """Set (endpoint) or remove ("off") the OTel env in user settings. The marker lists the keys agentic-dev added:
+    `off` removes only those, never telemetry the user configured by hand (even with identical values)."""
     env = settings.setdefault("env", {})
     if not isinstance(env, dict):
         raise ValueError("settings.env no es un objeto")
+    ours = [k for k in (env.get(OTEL_MARK) or "").split(",") if k]
     if endpoint == "off":
-        if env.get(OTEL_MARK) != "1":
+        if not ours:
             return []
-        for k in otel_env("http://x"):
+        for k in ours:
             env.pop(k, None)
+        env.pop(OTEL_MARK, None)
         return ["OTel desactivado"]
     want = otel_env(endpoint)
-    if env.get(OTEL_MARK) != "1" and any(k in env and env[k] != v for k, v in want.items()):
+    if any(k in env and env[k] != v and k not in ours for k, v in want.items()):
         raise ValueError("telemetría OTel ya configurada a mano en settings.env: no se pisa")
-    if all(env.get(k) == v for k, v in want.items()):
+    added = [k for k, v in want.items() if k not in env or k in ours]
+    if all(env.get(k) == v for k, v in want.items()) and set(added) == set(ours):
         return []
-    env.update(want)
+    env.update({k: want[k] for k in added})
+    if added:
+        env[OTEL_MARK] = ",".join(sorted(added))
     return [f"OTel → {want['OTEL_EXPORTER_OTLP_ENDPOINT']}"]
 
 

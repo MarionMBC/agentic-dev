@@ -29,18 +29,18 @@ CACHE = STATE_DIR / "costs-cache.json"
 
 
 def claude_config_dirs() -> list[Path]:
-    """CLAUDE_CONFIG_DIR (comma-separated, as ccusage reads it) or every ~/.claude* profile that has transcripts, plus
-    the workers' profile (AGENTIC_DEV_CLAUDE_CONFIG_DIR) wherever it lives."""
-    env = os.environ.get("CLAUDE_CONFIG_DIR")
-    if env:
-        return [Path(p.strip()) for p in env.split(",") if p.strip()]
-    dirs = [d for d in Path.home().glob(".claude*") if d.is_dir() and (d / "projects").is_dir()]
-    extra = os.environ.get("AGENTIC_DEV_CLAUDE_CONFIG_DIR")
-    if extra and (Path(extra).expanduser() / "projects").is_dir():
-        dirs.append(Path(extra).expanduser())
+    """Every Claude Code profile with transcripts: ~/.claude*, the one in CLAUDE_CONFIG_DIR (inherited by every process
+    Claude Code starts — never treated as the only one) and the workers' (AGENTIC_DEV_CLAUDE_CONFIG_DIR).
+    AGENTIC_DEV_COSTS_DIRS (comma-separated) narrows the scan to exactly those."""
+    only = os.environ.get("AGENTIC_DEV_COSTS_DIRS")
+    if only:
+        return [Path(x.strip()).expanduser() for x in only.split(",") if x.strip()]
+    cands = list(Path.home().glob(".claude*"))
+    for var in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR"):
+        cands += [Path(x.strip()).expanduser() for x in (os.environ.get(var) or "").split(",") if x.strip()]
     out: list[Path] = []
-    for d in sorted(dirs):
-        if d.resolve() not in [o.resolve() for o in out]:
+    for d in sorted(cands):
+        if d.is_dir() and (d / "projects").is_dir() and d.resolve() not in [o.resolve() for o in out]:
             out.append(d)
     return out
 
@@ -86,29 +86,39 @@ def _transcripts(dirs: list[Path]) -> list[tuple[str, Path]]:
     return out
 
 
-def _mentions_task(f: Path, task_id: bytes, repo: bytes) -> bool:
-    """A tool call (assistant tool_use input) names the task id and the repo. Tool results (a `ls` listing) and
-    plain chat don't count."""
+def _norm(text: str) -> str:
+    return text.replace("\\\\", "/").replace("\\", "/").lower()
+
+
+def _mentions_task(f: Path, task_id: bytes, repo_root: Path) -> bool:
+    """A tool call (assistant tool_use input) names the task id and this repo — the repo folder as a path segment in the
+    input, or the call ran inside the repo (cwd). Tool results (a `ls` listing) and plain chat don't count."""
     rx = re.compile(re.escape(task_id) + rb"(?!\d)")
+    name = repo_root.name.lower()
+    seg = re.compile(r"(^|[/\s\"'~])" + re.escape(name) + r"($|[/\s\"'])")
+    root = _norm(str(repo_root.resolve())).rstrip("/")
     with f.open("rb") as fh:
         for line in fh:
-            if b'"tool_use"' in line and task_id in line and repo in line and rx.search(line):
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                content = ((entry.get("message") or {}).get("content") or []) if isinstance(entry, dict) else []
-                for c in content if isinstance(content, list) else []:
-                    if isinstance(c, dict) and c.get("type") == "tool_use":
-                        blob = json.dumps(c.get("input"), ensure_ascii=False).encode("utf-8")
-                        if rx.search(blob) and (repo in blob or repo.decode("utf-8") in str(entry.get("cwd") or "")):
-                            return True
+            if b'"tool_use"' not in line or not rx.search(line):
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            content = ((entry.get("message") or {}).get("content") or []) if isinstance(entry, dict) else []
+            cwd = _norm(str(entry.get("cwd") or "")).rstrip("/") if isinstance(entry, dict) else ""
+            in_repo = bool(cwd) and (cwd == root or cwd.startswith(root + "/"))
+            for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_use":
+                    blob = json.dumps(c.get("input"), ensure_ascii=False)
+                    if rx.search(blob.encode("utf-8")) and (in_repo or seg.search(_norm(blob))):
+                        return True
     return False
 
 
 def task_sessions(task_id: str, repo_root: Path, since: _dt.datetime, dirs: list[Path]) -> list[str]:
     """Session ids (transcripts modified after `since`) with a tool call on this task of this repo."""
-    tid, repo = task_id.encode("utf-8"), repo_root.name.encode("utf-8")
+    tid = task_id.encode("utf-8")
     out: set[str] = set()
     for sid, f in _transcripts(dirs):
         if sid in out:
@@ -116,7 +126,7 @@ def task_sessions(task_id: str, repo_root: Path, since: _dt.datetime, dirs: list
         try:
             if _dt.datetime.fromtimestamp(f.stat().st_mtime, tz=_dt.timezone.utc) < since:
                 continue
-            if _mentions_task(f, tid, repo):
+            if _mentions_task(f, tid, repo_root):
                 out.add(sid)
         except OSError:
             continue

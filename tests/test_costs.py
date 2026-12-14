@@ -125,6 +125,8 @@ def test_task_report_attributes_sessions_by_tool_calls_without_double_counting_w
                                           + _tool_result("TASK-004-2026-12-13-calidad"), encoding="utf-8")
     (proj / "s-otherrepo.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004", cwd=repo + "x"), encoding="utf-8")
     (proj / "s-substr.jsonl").write_text(_tool_use("cd C:/x/myrepo && agentic-dev task advance TASK-004"), encoding="utf-8")
+    # the repo name as a bare word (a CLI named like the repo) run from another repo doesn't count either
+    (proj / "s-word.jsonl").write_text(_tool_use("cd C:/x/other && repo task advance TASK-004\nrepo done"), encoding="utf-8")
     (proj / "s-0040.jsonl").write_text(_tool_use("agentic-dev task advance TASK-0040", cwd=repo), encoding="utf-8")
     sub = proj / "s-other" / "subagents"  # a subagent of s-other worked the task from home, naming the repo path
     sub.mkdir(parents=True)

@@ -87,32 +87,48 @@ def _transcripts(dirs: list[Path]) -> list[tuple[str, Path]]:
 
 
 def _norm(text: str) -> str:
-    return text.replace("\\\\", "/").replace("\\", "/").lower()
+    """Path text with / separators; case-folded only where paths are case-insensitive (Windows)."""
+    text = text.replace("\\", "/")
+    return text.lower() if os.name == "nt" else text
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
 
 
 def _mentions_task(f: Path, task_id: bytes, repo_root: Path) -> bool:
-    """A tool call (assistant tool_use input) names the task id and this repo — the repo folder as a path segment in the
-    input, or the call ran inside the repo (cwd). Tool results (a `ls` listing) and plain chat don't count."""
-    rx = re.compile(re.escape(task_id) + rb"(?!\d)")
-    name = repo_root.name.lower()
-    seg = re.compile(r"(^|[/\s\"'~])" + re.escape(name) + r"($|[/\s\"'])")
+    """A tool call (assistant tool_use input) names the task id and this repo — the repo folder as a path component in
+    the input (`…/repo/…`, `~/repo`), or the call ran inside the repo (cwd). A bare word (`agentic-dev task …`), tool
+    results (a `ls` listing) and plain chat don't count."""
+    rx = re.compile(re.escape(task_id.decode("utf-8")) + r"(?!\d)")
+    name = re.escape(_norm(repo_root.name))
+    component = re.compile(r"/" + name + r"(?![\w.-])|(?<![\w.-])" + name + r"/")
     root = _norm(str(repo_root.resolve())).rstrip("/")
     with f.open("rb") as fh:
         for line in fh:
-            if b'"tool_use"' not in line or not rx.search(line):
+            if b'"tool_use"' not in line or task_id not in line:
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
                 continue
-            content = ((entry.get("message") or {}).get("content") or []) if isinstance(entry, dict) else []
-            cwd = _norm(str(entry.get("cwd") or "")).rstrip("/") if isinstance(entry, dict) else ""
+            if not isinstance(entry, dict):
+                continue
+            content = (entry.get("message") or {}).get("content") or []
+            cwd = _norm(str(entry.get("cwd") or "")).rstrip("/")
             in_repo = bool(cwd) and (cwd == root or cwd.startswith(root + "/"))
             for c in content if isinstance(content, list) else []:
-                if isinstance(c, dict) and c.get("type") == "tool_use":
-                    blob = json.dumps(c.get("input"), ensure_ascii=False)
-                    if rx.search(blob.encode("utf-8")) and (in_repo or seg.search(_norm(blob))):
-                        return True
+                if not (isinstance(c, dict) and c.get("type") == "tool_use"):
+                    continue
+                texts = _strings(c.get("input"))
+                if any(rx.search(t) for t in texts) and (in_repo or any(component.search(_norm(t)) for t in texts)):
+                    return True
     return False
 
 

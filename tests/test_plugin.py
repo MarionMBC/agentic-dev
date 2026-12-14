@@ -227,3 +227,14 @@ def test_cli_rejects_unknown_mcp_before_touching_profiles(monkeypatch, capsys):
     assert cli.main(["install-claude", "--mcp", "playwright,nope"]) == 2
     assert "nope" in capsys.readouterr().out
     assert cli.main(["where", "--skill", ""]) == 1
+
+
+def test_failed_settings_write_keeps_the_classic_files(tmp_path, monkeypatch):
+    prof = _classic_profile(tmp_path, monkeypatch, enabled=True)
+
+    def locked(path, settings):
+        raise OSError("settings.json bloqueado")
+    monkeypatch.setattr(claude_setup, "_write_settings", locked)
+    with pytest.raises(OSError):
+        claude_setup.install()
+    assert (prof / "hooks" / "agentic-autonomy.py").is_file()  # the classic hook still has its script

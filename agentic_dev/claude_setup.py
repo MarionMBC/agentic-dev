@@ -351,9 +351,7 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
         if state == "broken":
             lines.append(f"{prof}: el plugin {PLUGIN_NAME} está habilitado pero no instalado; se usa la instalación clásica")
         via_plugin = state == "active"
-        if via_plugin:  # a second copy would shadow the plugin's /agentic-dev and fire every hook twice
-            lines += _retire_classic_files(prof, check)
-        else:
+        if not via_plugin:
             for src_rel, dst_rel in FILES.items():
                 if _sync(SRC / src_rel, prof / dst_rel, check):
                     lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
@@ -371,6 +369,8 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
             lines.append(f"{prof}: {'pendiente' if check else 'aplicado'}: " + ", ".join(changes))
             if not check:
                 _write_settings(sp, settings)
+        if via_plugin:  # after settings: a failed write must not leave a classic hook pointing at a moved script
+            lines += _retire_classic_files(prof, check)
     if not profiles():
         lines.append("sin perfiles de Claude Code (~/.claude)")
     return lines or ["todo al día"]

@@ -5,9 +5,9 @@ argument-hint: <pedido> | hermes <pedido> | status | panel
 
 Pedido: $ARGUMENTS
 
-> **Flujo V1.0 (congelado, tag `v1.0.0`, 2026-12-13).** Código y skills en el worktree `~/agentic-dev-v1`, o en
-> `$AGENTIC_DEV_V1_ROOT` si está definida (no editar: es la referencia). Abajo, `~/agentic-dev-v1` es esa carpeta;
-> Read necesita la ruta absoluta (expande `~` con `echo ~` o lee la variable). En este flujo, TODO comando `agentic-dev <sub>` — en este archivo y en cada SKILL.md
+> **Flujo V1.0 (congelado, tag `v1.0.0`, 2026-12-13).** Código y skills en el worktree `~/agentic-dev-v1`,
+> o en `$AGENTIC_DEV_V1_ROOT` si está definida (no editar: es la referencia). Abajo, `~/agentic-dev-v1` es
+> esa carpeta; Read necesita la ruta absoluta (expande `~` con `echo ~` o lee la variable). En este flujo, TODO comando `agentic-dev <sub>` — en este archivo y en cada SKILL.md
 > que leas — se ejecuta como **`agentic-dev-v1 <sub>`** (mismo CLI 0.1.0, mismo formato de `.agent/`). El flujo nuevo
 > es `/agentic-dev`. Limitación: `hermes` (modo delegado) usa las skills registradas en Hermes, que son las de la V2.
 

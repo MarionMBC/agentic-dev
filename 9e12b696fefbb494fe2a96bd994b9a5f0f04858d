@@ -1,0 +1,4 @@
+Ledger fix CI Linux (solo tests)
+merge: 9e12b69 · rama: fix/ci-posix-quality-tests @ bf845a4 · main antes: 2060288
+revertir: git revert -m 1 9e12b69
+re-aplicar tras revertir: git revert <hash-del-revert>

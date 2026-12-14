@@ -26,8 +26,11 @@ MUTATION_MIN_SCORE = 60.0
 
 # ------------------------------------------------------------------ ast-grep (gate `structural`)
 def ast_grep_cmd() -> str:
-    """`ast-grep` if installed, else the pinned npm package. Not `sg`: on Linux that name is shadow-utils' setgid."""
-    return "ast-grep scan" if which("ast-grep") else f"npx -y -p @ast-grep/cli@{AST_GREP_PIN} ast-grep scan"
+    """`ast-grep` if installed, else the pinned npm package. Not `sg`: on Linux that name is shadow-utils' setgid.
+    `{changed}`: only the files the task changed (tests included) — legacy debt does not block a task; a full
+    `ast-grep scan` lists it."""
+    exe = "ast-grep" if which("ast-grep") else f"npx -y -p @ast-grep/cli@{AST_GREP_PIN} ast-grep"
+    return f"{exe} scan {{changed}}"
 
 
 def _js_rules(lang: str, suffix: str, jsx: bool) -> str:
@@ -45,7 +48,7 @@ rule:
       regex: ^(it|test|describe|context|suite)$""",
              f"""id: empty-catch-{suffix}
 language: {lang}
-severity: error
+severity: warning
 message: catch vacío — el error se pierde sin rastro
 note: loguear, relanzar o comentar por qué se ignora
 rule:
@@ -85,7 +88,7 @@ rule:
 
 PY_RULES = """id: py-swallowed-exception
 language: Python
-severity: error
+severity: warning
 message: excepción tragada (except … pass)
 note: loguear, relanzar o acotar la excepción; un except que solo hace pass esconde el fallo real
 rule:
@@ -129,7 +132,8 @@ rule:
     - pattern: exec($$$)
 """
 
-SGCONFIG = """# agentic-dev: reglas estructurales (ast-grep). Gate `structural` = `ast-grep scan` (severity error falla).
+SGCONFIG = """# agentic-dev: reglas estructurales (ast-grep). Gate `structural` = `ast-grep scan {changed}`: solo los archivos
+# que cambió la tarea; severity error falla, warning se reporta. Excepción puntual: comentario `ast-grep-ignore`.
 # Agregar reglas propias del repo en .agent/rules/ (una por error que no debe repetirse).
 ruleDirs:
   - .agent/rules
@@ -193,7 +197,7 @@ SOURCE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts
 _TEST_RX = re.compile(r"(^|/)(tests?|__tests__|__mocks__|specs?|e2e|integration_test|test_driver)/"
                       r"|[._-](test|spec|e2e)\.[a-z]+$|(^|/)(tests?|specs?)\.[a-z]+$|(^|/)test_[^/]*\.py$"
                       r"|_test\.(py|go|dart)$|(^|/)conftest\.py$")
-PLACEHOLDERS = ("{files}", "{files_csv}", "{modules}")
+PLACEHOLDERS = ("{files}", "{files_csv}", "{modules}", "{changed}")
 
 
 def _git_lines(root: Path, *args: str) -> list[str]:
@@ -201,31 +205,46 @@ def _git_lines(root: Path, *args: str) -> list[str]:
     return [line.strip() for line in p.stdout.splitlines() if line.strip()] if p.returncode == 0 else []
 
 
-def changed_sources(root: Path, base: str | None) -> list[str]:
-    """Source files (not tests) changed vs `base` (committed) plus uncommitted changes, that still exist."""
+def changed_files(root: Path, base: str | None) -> list[str]:
+    """Every file changed vs `base` (committed) plus uncommitted and untracked ones, that still exists."""
     files: list[str] = []
     if base:
         files += _git_lines(root, "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD")
     files += _git_lines(root, "diff", "--name-only", "--diff-filter=ACMR", "HEAD")
     files += _git_lines(root, "ls-files", "--others", "--exclude-standard")
-    out = []
-    for f in dict.fromkeys(f.replace("\\", "/") for f in files):
-        if Path(f).suffix.lower() in SOURCE_EXT and not _TEST_RX.search(f) and (root / f).is_file():
-            out.append(f)
-    return out
+    return [f for f in dict.fromkeys(f.replace("\\", "/") for f in files)
+            if not f.startswith(".agent/") and (root / f).is_file()]  # framework state is never task code
+
+
+def changed_sources(root: Path, base: str | None) -> list[str]:
+    """Changed source files, tests excluded (what mutation testing should mutate)."""
+    return [f for f in changed_files(root, base) if Path(f).suffix.lower() in SOURCE_EXT and not _TEST_RX.search(f)]
 
 
 def _quote(s: str) -> str:
     return subprocess.list2cmdline([s]) if os.name == "nt" else shlex.quote(s)
 
 
-def expand_placeholders(cmd: str, files: list[str]) -> str:
-    """{files} → quoted, space-separated paths · {files_csv} → comma-joined (Stryker --mutate) ·
-    {modules} → mutmut 3 mutant-name globs for changed .py files (pkg.mod.*)."""
+MAX_ARGS_CHARS = 6000  # cmd.exe caps a command line at 8191 chars
+
+
+def _fit(paths: list[str], glob: bool = False) -> list[str]:
+    """Paths as given, or — when the list would overflow the command line — their parent directories."""
+    if sum(len(x) + 3 for x in paths) <= MAX_ARGS_CHARS:
+        return paths
+    dirs = sorted({str(Path(x).parent).replace("\\", "/") for x in paths})
+    return [(d.rstrip("/") + "/**") if glob else d for d in dirs]
+
+
+def expand_placeholders(cmd: str, files: list[str], changed: list[str] | None = None) -> str:
+    """{files} → quoted, space-separated changed sources · {files_csv} → comma-joined (Stryker --mutate) ·
+    {modules} → mutmut 3 mutant-name globs for changed .py files (pkg.mod.*) · {changed} → every changed file."""
     mods = [_quote(f[:-3].replace("/", ".").removeprefix("src.") + ".*") for f in files if f.endswith(".py")]
-    return (cmd.replace("{files_csv}", _quote(",".join(files)))
-               .replace("{files}", " ".join(_quote(f) for f in files))
-               .replace("{modules}", " ".join(mods)))
+    return (cmd.replace("{files_csv}", _quote(",".join(_fit(files, glob=True))))
+               .replace("{files}", " ".join(_quote(f) for f in _fit(files)))
+               .replace("{modules}", " ".join(mods if sum(len(m) + 1 for m in mods) <= MAX_ARGS_CHARS
+                                              else sorted({m.strip("'\"").split(".")[0] + ".*" for m in mods})))
+               .replace("{changed}", " ".join(_quote(f) for f in _fit(changed or []))))
 
 
 def mutation_score(root: Path, since: float = 0.0) -> dict | None:

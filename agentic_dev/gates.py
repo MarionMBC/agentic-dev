@@ -30,6 +30,11 @@ def _expand(root: Path, cmd: str, base: str | None) -> tuple[str | None, str | N
     """Fill {files}/{files_csv}/{modules} with the changed source files. (None, reason) when there is nothing to run."""
     if not any(ph in cmd for ph in quality.PLACEHOLDERS):
         return cmd, None
+    changed = quality.changed_files(root, base)
+    if "{changed}" in cmd:
+        if not changed:
+            return None, f"sin archivos cambiados respecto de {base or 'HEAD'}"
+        return quality.expand_placeholders(cmd, [], changed), None
     files = quality.changed_sources(root, base)
     if "{modules}" in cmd:
         files = [f for f in files if f.endswith(".py")]

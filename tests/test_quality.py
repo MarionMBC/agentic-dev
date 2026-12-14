@@ -67,9 +67,9 @@ def test_rule_bodies_have_unique_ids_and_language():
 
 def test_ast_grep_cmd_prefers_local_binary_and_never_sg(monkeypatch):
     monkeypatch.setattr(quality, "which", lambda n: "/usr/bin/ast-grep" if n == "ast-grep" else None)
-    assert quality.ast_grep_cmd() == "ast-grep scan"
+    assert quality.ast_grep_cmd() == "ast-grep scan {changed}"
     monkeypatch.setattr(quality, "which", lambda n: None)
-    assert quality.ast_grep_cmd() == f"npx -y -p @ast-grep/cli@{quality.AST_GREP_PIN} ast-grep scan"
+    assert quality.ast_grep_cmd() == f"npx -y -p @ast-grep/cli@{quality.AST_GREP_PIN} ast-grep scan {{changed}}"
 
 
 # ------------------------------------------------------------------ mutation: changed files + placeholders
@@ -162,6 +162,26 @@ def test_modules_placeholder_skips_when_no_python_changed(repo):
     assert gates.run_gates(repo, only=["mutation"], base="main")["gates"]["mutation"]["status"] == "skipped"
 
 
+def test_changed_placeholder_includes_tests_and_skips_when_clean(repo):
+    script = repo.parent / f"echo_args_{repo.name}.py"
+    script.write_text("import sys, json; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    _gates_cfg(repo, {"structural": f'"{sys.executable}" "{script}" {{changed}}'})
+    assert gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]["status"] == "skipped"
+    (repo / "src" / "x.test.ts").write_text("", encoding="utf-8")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    g = gates.run_gates(repo, only=["structural"], base="main")["gates"]["structural"]
+    assert g["status"] == "passed" and json.loads(g["output_tail"].splitlines()[-1]) == ["README.md", "src/x.test.ts"]
+
+
+def test_long_file_lists_collapse_to_directories(monkeypatch):
+    monkeypatch.setattr(quality, "MAX_ARGS_CHARS", 50)
+    files = [f"src/feature/file_{i}.ts" for i in range(10)] + ["lib/a.ts"]
+    out = quality.expand_placeholders("x {files} | y {files_csv}", files)
+    assert "file_3" not in out and "src/feature" in out and "src/feature/**" in out and "lib/**" in out
+    mods = quality.expand_placeholders("m {modules}", [f"pkg/sub/mod_{i}.py" for i in range(10)])
+    assert mods == "m pkg.*"
+
+
 def test_gate_order_has_structural_and_mutation():
     assert gates.GATE_ORDER.index("structural") < gates.GATE_ORDER.index("test") < gates.GATE_ORDER.index("mutation")
 
@@ -172,7 +192,7 @@ def test_discovery_structural_and_stryker(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "vitest"},
                                                        "devDependencies": {"@stryker-mutator/core": "^10"}}), encoding="utf-8")
     cmds = discover.discover(tmp_path)["commands"]
-    assert cmds["structural"].endswith("scan")
+    assert cmds["structural"].endswith("scan {changed}")
     assert cmds["mutation"] == "npx stryker run --mutate {files_csv} --reporters json,clear-text"
 
 

@@ -348,14 +348,16 @@ Lo que un agente levanta para una tarea se registra al crearlo y se borra cuando
 agentic-dev env add TASK-012 container pg-t012            # docker rm -f
 agentic-dev env add TASK-012 compose t012                 # se baja el proyecto compose (sus volúmenes quedan)
 agentic-dev env add TASK-012 worktree C:/src/wt-t012-a    # git worktree remove
-agentic-dev env add TASK-012 dir C:/tmp/t012-fixtures     # se borra la carpeta
+agentic-dev env add TASK-012 dir "$TEMP/t012-fixtures"   # carpeta: solo en el temporal o .agent/tmp
 agentic-dev env add TASK-012 process 4242                 # servidor dev en background
 agentic-dev env add TASK-012 container pg-dev --keep      # compartido: no se borra al cerrar
 agentic-dev env list
 ```
 
 En modo `full` se borran solos al pasar a DONE; en `guarded` se listan con el comando (`agentic-dev env clean T`)
-para correrlo con autorización. BLOCKED conserva los ambientes, porque la tarea se puede retomar. Nunca se borra el
+para correrlo con autorización. BLOCKED conserva los ambientes, porque la tarea se puede retomar. Al registrar se guarda la identidad (id docker,
+hora de arranque del proceso) y solo se borra si sigue siendo el mismo. Las carpetas solo pueden estar dentro del
+temporal del sistema o de `.agent/tmp` y no contener ningún `.git`. Nunca se borra el
 repo ni una carpeta que lo contenga, home, una raíz de unidad, `~/.agentic-dev`, un repositorio git ni un
 symlink/junction. Los volúmenes de docker tampoco: el guard prohíbe borrarlos en cualquier modo, así que quedan y el
 aviso los nombra.

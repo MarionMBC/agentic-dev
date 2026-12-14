@@ -279,8 +279,10 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
     msg = f"merge {st['merge_commit']} en {base} · rollback {rollback} · revertir: git revert -m 1 {st['merge_commit']}"
     if ncode != 0:
         msg += f" · git note FALLÓ (el ledger queda solo en el mensaje del merge): {nout[-200:]}"
+    base_pushed = False
     if push:
         code, out = _gitc(root, "push", "origin", base)
+        base_pushed = code == 0
         msg += " · push ok" if code == 0 else f" · push FALLÓ: {out[-300:]}"
         if ncode == 0:
             code, out = _gitc(root, "push", "origin", f"refs/notes/{LEDGER_REF}")
@@ -288,7 +290,12 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
                 msg += (f" · push de notes FALLÓ (`git fetch origin refs/notes/{LEDGER_REF}:refs/notes/ledger-origin && "
                         f"git notes --ref {LEDGER_REF} merge refs/notes/ledger-origin`): {out[-200:]}")
     # the branch is merged and its head is in the ledger: it is never used again (recreate: git branch <name> <head>)
-    if _autonomy(root) == "full":
+    if not name.startswith("agentic/TASK-") or name == base:
+        dcode = 1  # only the task's own branch is ever deleted
+    elif push and not base_pushed:  # the merge exists only here: the branch (local and remote) is still the copy
+        dcode = 1
+        msg += f" · rama {name} conservada (el push de {base} falló)"
+    elif _autonomy(root) == "full":
         dcode, dout = _gitc(root, "branch", "-d", name)
         msg += f" · rama {name} borrada (era {head})" if dcode == 0 else f" · rama {name} NO borrada: {dout[-200:]}"
     else:  # guarded: deleting a branch needs the user's go-ahead
@@ -913,8 +920,18 @@ def cmd_costs(a) -> int:
     return 1 if rep.get("error") else 0
 
 
+def _cleanup_allowed(root: Path) -> bool:
+    """Deleting needs full autonomy, a human at a terminal, or AGENTIC_DEV_ALLOW=cleanup (the guard asks first)."""
+    if _autonomy(root) == "full" or sys.stdin.isatty() or os.environ.get("AGENTIC_DEV_ALLOW") == "cleanup":
+        return True
+    print("✗ modo guarded: borrar requiere autorización del usuario (terminal interactiva o AGENTIC_DEV_ALLOW=cleanup)")
+    return False
+
+
 def cmd_env(a) -> int:
     root = find_root()
+    if a.action == "clean" and not _cleanup_allowed(root):
+        return 1
     try:
         if a.action == "add":
             cleanup.add(root, a.task, a.kind, a.ref, keep=a.keep, note=a.note or "")
@@ -925,8 +942,12 @@ def cmd_env(a) -> int:
             lines = cleanup.clean_task(root, a.task, include_keep=a.all)
             print("\n".join(lines) or "nada que borrar")
             return 1 if any(x.startswith("✗") for x in lines) else 0
-        sts = [taskstate.load(root, a.task)] if a.task else [
-            json.loads(p.read_text(encoding="utf-8")) for p in sorted(taskstate.artifacts_dir(root).glob("TASK-*/state.json"))]
+        sts = [taskstate.load(root, a.task)] if a.task else []
+        for p in [] if a.task else sorted(taskstate.artifacts_dir(root).glob("TASK-*/state.json")):
+            try:
+                sts.append(json.loads(p.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as ex:
+                print(f"✗ {p.parent.name}: state.json ilegible ({ex})")
         for st in sts:
             for e in st.get("temp_envs", []):
                 state = ("borrado " + e["cleaned_at"]) if e.get("cleaned_at") else (
@@ -940,6 +961,8 @@ def cmd_env(a) -> int:
 
 def cmd_clean(a) -> int:
     root = find_root()
+    if a.yes and not _cleanup_allowed(root):
+        return 1
     lines = cleanup.sweep(root if (root / ".agent").is_dir() else None, apply=a.yes)
     if not lines:
         print("sin basura: nada que borrar")
@@ -1197,8 +1220,9 @@ def main(argv: list[str] | None = None) -> int:
     e = esp.add_parser("add", help="registrar un ambiente que levantaste para la tarea")
     e.add_argument("task")
     e.add_argument("kind", choices=cleanup.KINDS)
-    e.add_argument("ref", help="nombre del contenedor/red/proyecto compose/imagen, ruta absoluta o PID "
-                                "(los volúmenes nunca se borran)")
+    e.add_argument("ref", help="nombre del contenedor/red/proyecto compose/imagen (ya creado), PID vivo o ruta "
+                                "absoluta dentro del temporal del sistema o de .agent/tmp (los volúmenes nunca se "
+                                "borran)")
     e.add_argument("--keep", action="store_true", help="se usa después de la tarea: no borrarlo al cerrar")
     e.add_argument("--note")
     e = esp.add_parser("list")

@@ -75,15 +75,33 @@ def test_dir_env_is_removed_on_done_and_kept_ones_stay(repo, tmp_path):
     assert cleanup.clean_task(repo, tid) == []  # already done: nothing twice
 
 
-@pytest.mark.parametrize("bad", ["repo", "parent", "home", "state", "gitrepo", "relative"])
+@pytest.mark.parametrize("bad", ["repo", "parent", "home", "state", "gitrepo", "relative", "dotgit", "DOTGIT",
+                                 "repo_src", "nested_repo", "foreign_worktree", "system", "unc", "extended", "outside"])
 def test_dangerous_dirs_are_refused(repo, tmp_path, bad):
     tid = _task(repo)
     other = tmp_path / "other"
     (other / ".git").mkdir(parents=True)
+    (repo / "src").mkdir()
+    deep = tmp_path / "box" / "a" / "b"
+    (deep / ".git").mkdir(parents=True)
+    wt = tmp_path / "fwt"
+    wt.mkdir()
+    (wt / ".git").write_text("gitdir: C:/elsewhere/.git/worktrees/x\n")
     ref = {"repo": str(repo), "parent": str(repo.parent), "home": str(Path.home()), "state": str(cleanup.STATE_DIR),
-           "gitrepo": str(other), "relative": "scratch"}[bad]
+           "gitrepo": str(other), "relative": "scratch", "dotgit": str(repo / ".git"), "DOTGIT": str(repo / ".GIT"),
+           "repo_src": str(repo / "src"), "nested_repo": str(tmp_path / "box"), "foreign_worktree": str(wt),
+           "system": os.environ.get("SystemRoot", "/usr"), "unc": "\\\\localhost\\c$\\Windows",
+           "extended": "\\\\?\\" + str(tmp_path / "scratch"), "outside": str(Path.home() / "Desktop")}[bad]
     with pytest.raises(cleanup.CleanupError):
         cleanup.add(repo, tid, "dir", ref)
+
+
+def test_repo_agent_tmp_is_allowed(repo):
+    tid = _task(repo)
+    d = repo / ".agent" / "tmp" / "fixtures"
+    d.mkdir(parents=True)
+    cleanup.add(repo, tid, "dir", str(d))
+    assert cleanup.clean_task(repo, tid)[0].startswith("✓") and not d.exists()
 
 
 def test_dir_turned_dangerous_after_registration_is_not_removed(repo, tmp_path):
@@ -117,28 +135,97 @@ def test_worktree_env(repo, tmp_path):
     assert not wt.exists() and str(wt) not in _g(repo, "worktree", "list")
 
 
+class FakeDocker:
+    def __init__(self):
+        self.ids = {"container:pg-t008": "c1", "compose:t008": "a1\nb1", "network:net-t008": "n1"}
+        self.calls = []
+
+    def __call__(self, args, timeout=300):
+        self.calls.append(args)
+        if args[1] == "ps":
+            v = self.ids.get("compose:" + args[-1].rsplit("=", 1)[1])
+            return (0, v or "")
+        if args[2:3] == ["inspect"]:
+            v = self.ids.get(f"{args[1]}:{args[-1]}")
+            return (0, v) if v else (1, f"Error: No such object: {args[-1]}")
+        return 0, ""
+
+
 def test_docker_env_uses_the_right_command(repo, monkeypatch):
     tid = _task(repo)
-    calls = []
+    fake = FakeDocker()
     monkeypatch.setattr(cleanup, "which", lambda n: n)
-    monkeypatch.setattr(cleanup, "_run", lambda args, timeout=300: (calls.append(args), (1, "Error: No such container: x"))[1])
+    monkeypatch.setattr(cleanup, "_run", fake)
     cleanup.add(repo, tid, "container", "pg-t008")
     cleanup.add(repo, tid, "compose", "t008")
-    assert all(x.startswith("✓") for x in cleanup.clean_task(repo, tid))  # already gone counts as removed
-    assert ["docker", "rm", "-f", "pg-t008"] in calls
-    assert ["docker", "compose", "-p", "t008", "down", "--remove-orphans"] in calls
-    assert not any("-v" in c or c[1:3] == ["volume", "rm"] for c in calls)  # volumes: never deleted
+    assert all(x.startswith("✓") for x in cleanup.clean_task(repo, tid))
+    assert ["docker", "rm", "-f", "pg-t008"] in fake.calls
+    assert ["docker", "compose", "-p", "t008", "down", "--remove-orphans"] in fake.calls
+    assert not any("-v" in c or c[1:3] == ["volume", "rm"] for c in fake.calls)  # volumes: never deleted
     with pytest.raises(cleanup.CleanupError):
         cleanup.add(repo, tid, "volume", "pgdata")
+    with pytest.raises(cleanup.CleanupError):
+        cleanup.add(repo, tid, "container", "no-existe")  # registered right after creating it, never before
+
+
+def test_docker_env_that_changed_is_not_touched(repo, monkeypatch):
+    tid = _task(repo)
+    fake = FakeDocker()
+    monkeypatch.setattr(cleanup, "which", lambda n: n)
+    monkeypatch.setattr(cleanup, "_run", fake)
+    cleanup.add(repo, tid, "container", "pg-t008")
+    cleanup.add(repo, tid, "compose", "t008")
+    cleanup.add(repo, tid, "network", "net-t008")
+    fake.ids.update({"container:pg-t008": "c2", "compose:t008": "z9"})  # same names, other resources now
+    del fake.ids["network:net-t008"]  # gone: counts as removed
+    lines = cleanup.clean_task(repo, tid)
+    assert [x[0] for x in lines] == ["✗", "✗", "✓"]
+    assert not any(c[1] in ("rm", "compose") for c in fake.calls)
+
+
+def test_entry_without_identity_is_refused(repo, monkeypatch):
+    """A hand-edited state.json entry skips `add`: teardown validates it again and never acts blind."""
+    tid = _task(repo)
+    st = taskstate.load(repo, tid)
+    st["temp_envs"] = [{"kind": "process", "ref": "-1"}, {"kind": "container", "ref": "x"}, {"kind": "bogus", "ref": "x"}]
+    taskstate.save(repo, st)
+    monkeypatch.setattr(cleanup.os, "kill", lambda *a: pytest.fail("killed"))
+    assert all(x.startswith("✗") for x in cleanup.clean_task(repo, tid))
     with pytest.raises(cleanup.CleanupError):
         cleanup.add(repo, tid, "container", "--all")  # not an option smuggled as a name
 
 
 def test_process_env_refuses_self_and_init(repo):
     tid = _task(repo)
-    for pid in ("0", "1", str(os.getpid()), "abc"):
+    for pid in ("0", "1", str(os.getpid()), str(os.getppid()), "abc", "-1"):
         with pytest.raises(cleanup.CleanupError):
             cleanup.add(repo, tid, "process", pid)
+
+
+def test_process_env_kills_only_the_same_process(repo, monkeypatch):
+    import sys
+    tid = _task(repo)
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        cleanup.add(repo, tid, "process", str(p.pid))
+        assert taskstate.load(repo, tid)["temp_envs"][0]["identity"]
+        assert cleanup.clean_task(repo, tid)[0].startswith("✓")
+        assert p.wait(timeout=10) is not None
+    finally:
+        p.kill()
+    # a recycled PID: same number, another start time
+    tid2 = _task(repo)
+    q = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        cleanup.add(repo, tid2, "process", str(q.pid))
+        with monkeypatch.context() as m:  # undone before q.kill(), which uses os.kill itself on POSIX
+            m.setattr(cleanup, "_proc_start", lambda pid: "otro-arranque")
+            m.setattr(cleanup.os, "kill", lambda *a: pytest.fail("killed a recycled PID"))
+            m.setattr(cleanup.os, "killpg", lambda *a: pytest.fail("killed a recycled PID"), raising=False)
+            m.setattr(cleanup, "_run", lambda *a, **k: pytest.fail("taskkill on a recycled PID"))
+            assert cleanup.clean_task(repo, tid2)[0].startswith("✗")
+    finally:
+        q.kill()
 
 
 def test_advance_to_done_tears_down(repo, tmp_path, monkeypatch, capsys):
@@ -193,7 +280,9 @@ def test_quarantine_retention(repo, monkeypatch):
 
 def test_old_worker_images_never_the_current_one(monkeypatch):
     monkeypatch.setattr(cleanup, "which", lambda n: n)
-    out = "agentic-dev-worker:1\nagentic-dev-worker:2-aaaa\nagentic-dev-worker:2-bbbb\nother:1"
+    old, new = "2026-01-01 10:00:00 -0600 CST", time.strftime("%Y-%m-%d %H:%M:%S") + " -0600 CST"
+    out = (f"agentic-dev-worker:1\t{old}\nagentic-dev-worker:2-aaaa\t{old}\nagentic-dev-worker:2-bbbb\t{old}\n"
+           f"agentic-dev-worker:3-fresh\t{new}\nother:1\t{old}")
     removed = []
 
     def run(args, timeout=300):
@@ -252,6 +341,17 @@ def test_sweep_old_scanner_dirs(tmp_path, monkeypatch):
     assert not old.exists() and fresh.exists()  # a scan still running is never touched
 
 
+def test_merge_never_deletes_a_branch_outside_agentic_task(repo, monkeypatch):
+    _g(repo, "switch", "-qc", "feature/x")
+    (repo / "a.txt").write_text("v4\n")
+    _g(repo, "commit", "-qam", "task")
+    monkeypatch.setattr(cli.taskstate, "save", lambda root, st: None)
+    monkeypatch.setenv("AGENTIC_DEV_AUTONOMY", "full")
+    st = {"id": "TASK-003", "title": "x", "branch": "feature/x", "branch_base": "main"}
+    assert cli._task_merge(repo, st, push=False) == 0
+    assert "feature/x" in _g(repo, "branch", "--list")
+
+
 def test_merge_keeps_the_branch_in_guarded_mode(repo, monkeypatch, capsys):
     _g(repo, "switch", "-qc", "agentic/TASK-002")
     (repo / "a.txt").write_text("v3\n")
@@ -268,6 +368,91 @@ def test_guard_asks_before_cleanup_commands():
         "g", Path(__file__).parent.parent / "hermes" / "plugins" / "agentic-dev" / "guard.py")
     g = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g)
-    cats = {c for c, rx in g.RULES if rx.search("agentic-dev clean --yes")}
-    assert "cleanup" in cats and not any(rx.search("agentic-dev clean") for c, rx in g.RULES if c == "cleanup")
-    assert any(rx.search("agentic-dev env clean TASK-1") for c, rx in g.RULES if c == "cleanup")
+    rx = dict(g.RULES)["cleanup"]
+    for cmd in ("agentic-dev clean --yes", "agentic-dev clean --y", "python -m agentic_dev clean --yes",
+                "agentic-dev.exe clean --yes", '"agentic-dev" clean --yes', "uv run agentic-dev env clean TASK-1",
+                "python -m agentic_dev env clean T"):
+        assert rx.search(cmd), cmd
+    assert not rx.search("agentic-dev clean") and not rx.search("agentic-dev env list")
+
+
+def test_cli_refuses_cleanup_in_guarded_mode_without_a_human(repo, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "find_root", lambda: repo)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    monkeypatch.delenv("AGENTIC_DEV_ALLOW", raising=False)
+
+    class A:
+        yes = True
+    assert cli.cmd_clean(A()) == 1 and "guarded" in capsys.readouterr().out
+    monkeypatch.setenv("AGENTIC_DEV_ALLOW", "cleanup")
+    monkeypatch.setattr(cleanup, "sweep", lambda root, apply: [])
+    assert cli.cmd_clean(A()) == 0
+
+
+def test_sweep_isolation_orphans(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    iso = state / "isolation"
+    old, live = iso / "run-old", iso / "run-live"
+    old.mkdir(parents=True)
+    live.mkdir()
+    (live / ".deadline").write_text(str(time.time() + 3600))
+    t = time.time() - 2 * 86400
+    os.utime(old, (t, t))
+    monkeypatch.setattr(cleanup, "STATE_DIR", state)
+    monkeypatch.setattr(cleanup.tempfile, "gettempdir", lambda: str(tmp_path / "sysTemp"))
+    (tmp_path / "sysTemp").mkdir()
+    monkeypatch.setattr(cleanup, "old_worker_images", lambda current=None, min_age_days=0: [])
+    assert any("run-old" in x for x in cleanup.sweep(None, apply=False))
+    cleanup.sweep(None, apply=True)
+    assert not old.exists() and live.exists()
+
+
+def test_stray_tmp_dirs_need_a_git_repo(tmp_path):
+    (tmp_path / "tmpab12cd34").mkdir()
+    assert cleanup.stray_tmp_dirs(tmp_path) == []
+
+
+def test_merge_keeps_branches_when_the_base_push_fails(repo, monkeypatch, capsys):
+    _g(repo, "switch", "-qc", "agentic/TASK-004")
+    (repo / "a.txt").write_text("v5\n")
+    _g(repo, "commit", "-qam", "task")
+    monkeypatch.setattr(cli.taskstate, "save", lambda root, st: None)
+    monkeypatch.setenv("AGENTIC_DEV_AUTONOMY", "full")
+    st = {"id": "TASK-004", "title": "x", "branch": "agentic/TASK-004", "branch_base": "main"}
+    assert cli._task_merge(repo, st, push=True) == 0  # no origin: the push fails
+    out = capsys.readouterr().out
+    assert "agentic/TASK-004" in _g(repo, "branch", "--list") and "conservada" in out
+
+
+def test_env_list_survives_a_corrupt_state(repo, monkeypatch, capsys):
+    tid = _task(repo)
+    bad = taskstate.artifacts_dir(repo) / "TASK-999-x"
+    bad.mkdir()
+    (bad / "state.json").write_text("{nope")
+    monkeypatch.setattr(cli, "find_root", lambda: repo)
+
+    class A:
+        action, task = "list", None
+    assert cli.cmd_env(A()) == 0 and "ilegible" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="taskkill /T on Windows; killpg covered by POSIX semantics")
+def test_process_tree_is_killed(repo):
+    import sys
+    tid = _task(repo)
+    code = ("import subprocess,sys,time;"
+            "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']);"
+            "print(c.pid,flush=True);time.sleep(60)")
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    child = int(p.stdout.readline())
+    try:
+        cleanup.add(repo, tid, "process", str(p.pid))
+        assert cleanup.clean_task(repo, tid)[0].startswith("✓")
+        p.wait(timeout=10)
+        deadline = time.time() + 10
+        while cleanup._proc_start(child) and time.time() < deadline:
+            time.sleep(0.2)
+        assert cleanup._proc_start(child) is None
+    finally:
+        p.kill()
+        subprocess.run(["taskkill", "/F", "/PID", str(child)], capture_output=True)

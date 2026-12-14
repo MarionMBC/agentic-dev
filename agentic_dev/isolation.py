@@ -309,7 +309,7 @@ def _quarantine(src: Path, qdir: Path, rel: str) -> Path:
     return out
 
 
-# token as the URL user: known prefixes, a classic 40-hex GitHub PAT, a 52-char Azure DevOps PAT
+# token as the URL user: known prefixes, a classic 40-hex GitHub PAT, a 52- or 84-char Azure DevOps PAT
 _CRED_IN_CONFIG = re.compile(r"extraheader\s*=|://[^/\s@:]+:[^/\s@]+@|://(gh[pousr]_|glpat-|github_pat_)[^/\s@]*@|"
                              r"://([0-9a-f]{40}|[a-z0-9]{52}|[a-z0-9]{84})@", re.I)
 

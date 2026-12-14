@@ -32,11 +32,16 @@ a{color:inherit}
 """
 
 
+def _no_ctl(s: str) -> str:
+    """The placeholder characters (\\0 images, \\x01 links) never reach the output, not even inside code."""
+    return s.replace("\0", "").replace("\x01", "")
+
+
 def _inline(text: str, img_src) -> str:
     out, pos = [], 0
     for m in re.finditer(r"`([^`]+)`", text):
         out.append(_inline_plain(text[pos:m.start()], img_src))
-        out.append(f"<code>{html.escape(m.group(1))}</code>")
+        out.append(f"<code>{html.escape(_no_ctl(m.group(1)))}</code>")
         pos = m.end()
     out.append(_inline_plain(text[pos:], img_src))
     return "".join(out)
@@ -44,7 +49,7 @@ def _inline(text: str, img_src) -> str:
 
 def _inline_plain(text: str, img_src) -> str:
     # \0 marks images and \1 marks links below: never taken from the input, so the two cannot be confused
-    t = html.escape(text.replace("\0", "").replace("\x01", ""), quote=True)  # quotes too: a link cannot break out of href="…"
+    t = html.escape(_no_ctl(text), quote=True)  # quotes too: a link cannot break out of href="…"
     figs: list[str] = []  # built last: link/bold rules must never run over an image's generated attributes
 
     def img(m):
@@ -95,7 +100,7 @@ def md_to_html(md: str, img_src=lambda s: None) -> str:
             while j < len(lines) and not lines[j].strip().startswith("```"):
                 buf.append(lines[j])
                 j += 1
-            out.append("<pre><code>" + html.escape("\n".join(buf)) + "</code></pre>")
+            out.append("<pre><code>" + html.escape(_no_ctl("\n".join(buf))) + "</code></pre>")
             i = j + 1
             continue
         m = re.match(r"^(#{1,6})\s+(.*)", s)

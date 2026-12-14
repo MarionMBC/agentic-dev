@@ -264,28 +264,42 @@ digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
-| el repo en `/work` (lectura y escritura) | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
-| una copia de `.credentials.json` del perfil (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
-| el framework en solo lectura (para el guard) | los plugins sincronizados de la cuenta (van a un tmpfs) |
+| el repo en `/work` (lectura y escritura), con `.git/config` y `.git/hooks` en **solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
+| el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
 
-Además: `--cap-drop ALL`, `no-new-privileges`, 4 GB, 2 CPU, 512 procesos, y `timeout` dentro del contenedor (con
-`docker kill` como respaldo, también ante Ctrl+C). El guard corre adentro con la misma configuración que en el host,
-porque las variables `AGENTIC_DEV_RUNNER`, `_ALLOW`, `_PROTECTED_BRANCHES`, `_RUNNER_DENY_HOSTS` y `_GUARD` se pasan por
-nombre. Bloquea también leer la copia de credenciales, ya sea con Read, con Grep/Glob sobre la carpeta de config o con
-cat, base64, jq o python. Si Claude renueva el token adentro, la copia nueva vuelve al perfil del host antes de
-borrarse, para que no se pierda el refresh token rotado. Cada corrida anota su plazo, y una corrida caída la limpia la
-siguiente sin tocar las que siguen activas. Los commits hechos adentro llevan el `user.name`/`user.email` del repo.
+Además: `--read-only` (solo `/tmp`, el home y los plugins son tmpfs en RAM), `--cap-drop ALL`, `no-new-privileges`,
+4 GB, 2 CPU, 512 procesos, y `timeout` dentro del contenedor, con `docker kill` como respaldo también ante Ctrl+C o un
+error.
 
-Límites: el contenedor tiene red, porque necesita la API de Anthropic; usa `--network` en tu propio fork si quieres
-un proxy con lista blanca. Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que
-git no funciona ahí; usa un clon. Con `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) no se copia ningún archivo
-de credenciales.
+- **Guard**: corre adentro con la misma configuración que en el host. Las variables `AGENTIC_DEV_RUNNER`, `_ALLOW`,
+  `_PROTECTED_BRANCHES`, `_RUNNER_DENY_HOSTS` y `_GUARD` se pasan por nombre. Usa `/usr/bin/python3 -I`, así que un
+  paquete `agentic_dev` o un `.pth` plantado por el worker no lo reemplazan.
+- **Credenciales**: el contenedor no recibe el refresh token, por lo que no puede rotar tu login ni llevarse un token
+  de larga duración, y nunca se copia nada de vuelta al host. Si el access token vence antes del `--timeout`, la
+  corrida se rechaza: abre `claude` en el host para renovarlo, o usa `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
+  que es lo recomendado para corridas largas.
+- **Git**: los cambios a `.git/config` o a los hooks hechos adentro fallan, así que no hay hooks, `core.fsmonitor` ni
+  filtros que después se ejecuten en el host. Los commits llevan el `user.name`/`user.email` del repo.
+- **Limpieza**: cada corrida anota su plazo (con tope), y una corrida caída la limpia la siguiente.
+
+Límites:
+- El guard es una capa más, no una barrera: con red y la API de Anthropic, un worker decidido puede usar el access
+  token mientras dure.
+- El contenedor tiene red, porque necesita la API, y desde ahí se llega a servicios del host vía `host.docker.internal`.
+  Usa `--network` en tu fork si quieres un proxy con lista blanca.
+- Lo que el worker escriba en el repo (scripts de `package.json`, `conftest.py`…) **se ejecuta en el host** cuando
+  después corren `agentic-dev gates` o tus tests. Revisa el diff antes de correr gates de una corrida no confiable.
+- Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que git no funciona ahí; usa un
+  clon.
+- `npm install -g` de claude-code fija la versión, no sus dependencias transitivas.
 
 `--isolation wsl` corre `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` o `workers.wsl_distro`), con el
 login propio de esa distro (`npm i -g @anthropic-ai/claude-code` y `claude` una vez adentro). La distro necesita
 `python3` >= 3.11 para el guard: si no lo tiene, se rechaza antes de lanzar el worker, en vez de correr sin guard. Aísla
-las herramientas y el
-árbol de procesos, **no** los archivos: WSL monta `C:` en `/mnt/c`. Para aislar archivos, usa Docker. No verificado en
+las herramientas,
+**no** los archivos ni los procesos de Windows: WSL monta `C:` en `/mnt/c` y su interop deja lanzar `cmd.exe` o
+`powershell.exe` fuera del sandbox (desactívalo con `[interop] enabled=false` en `/etc/wsl.conf` de la distro). Para aislar archivos, usa Docker. No verificado en
 vivo en la máquina de desarrollo: solo tiene la VM interna de Docker Desktop, que se rechaza.
 
 ## Seguridad del propio sistema

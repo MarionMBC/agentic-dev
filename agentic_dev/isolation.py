@@ -44,6 +44,9 @@ WORKER_IMAGE = _image_tag()
 TOKEN_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 MODES = ("none", "docker", "wsl")
 CONTAINER_CFG = "/home/node/.claude"
+SETTINGS_IN_CONTAINER = "/etc/agentic-dev/worker-settings.json"
+GUARD_PYTHON = "/usr/bin/python3"
+MIN_TOKEN_LIFE_S = 300  # an access token must outlive the run by this margin (the copy cannot refresh)
 # read by the guard hook: the sandboxed guard must block exactly what the host guard blocks
 GUARD_VARS = ("AGENTIC_DEV_RUNNER", "AGENTIC_DEV_RUNNER_DENY_HOSTS", "AGENTIC_DEV_ALLOW",
               "AGENTIC_DEV_PROTECTED_BRANCHES", "AGENTIC_DEV_GUARD")
@@ -75,7 +78,10 @@ def hook_settings(python_path: str) -> dict:
     """Guard hook for a worker running where the framework is mounted at `python_path` (same rules as on the host)."""
     from .claude_worker import _settings_file
     settings = json.loads(_settings_file().read_text(encoding="utf-8"))
-    cmd = f"PYTHONPATH={shlex.quote(python_path)} python3 -m agentic_dev claude-hook"
+    # -I: no cwd, no PYTHONPATH, no user site on sys.path — a worker cannot plant /work/agentic_dev or a .pth to
+    # replace the guard. Absolute interpreter: a python3 dropped on PATH is never picked.
+    boot = f"import sys; sys.path.insert(0, {python_path!r}); import runpy; runpy.run_module('agentic_dev', run_name='__main__')"
+    cmd = f"{GUARD_PYTHON} -I -c {shlex.quote(boot)} claude-hook"
     for group in settings["hooks"]["PreToolUse"]:
         for h in group["hooks"]:
             h["command"] = cmd
@@ -100,22 +106,34 @@ def _passed_guard_vars(environ: dict) -> list[str]:
     return [k for k in GUARD_VARS if environ.get(k)]
 
 
-def _expires_at(f: Path) -> int:
+def _access_only_copy(cred: Path, dst: Path, timeout: int) -> None:
+    """The sandbox gets the access token only: no refresh token, so it can neither rotate the host's login nor carry a
+    long-lived token out; nothing is ever copied back. The token must outlive the run."""
     try:
-        return int(json.loads(f.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return 0
+        oauth = json.loads(cred.read_text(encoding="utf-8"))["claudeAiOauth"]
+        token, expires = oauth["accessToken"], int(oauth["expiresAt"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise IsolationError(f"no se pudo leer {cred}: {type(e).__name__}") from None
+    left = expires / 1000 - time.time()
+    if left < timeout + MIN_TOKEN_LIFE_S:
+        raise IsolationError(f"el token de {cred.parent.name} vence en {max(0, int(left // 60))} min, antes de que termine "
+                             f"el worker ({timeout // 60} min): abre `claude` en el host para renovarlo, baja --timeout o "
+                             "usa CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`)")
+    keep = {k: oauth[k] for k in ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier") if k in oauth}
+    dst.write_text(json.dumps({"claudeAiOauth": {**keep, "accessToken": token}}), encoding="utf-8")
 
 
-def _return_refreshed(copy: Path, host: Path) -> bool:
-    """A token refresh inside the sandbox may rotate the refresh token, invalidating the host's: hand the newer
-    credentials back (atomic replace) before the copy is deleted."""
-    if not copy.is_file() or _expires_at(copy) <= _expires_at(host):
-        return False
-    tmp = host.with_name(host.name + ".agentic-tmp")
-    shutil.copy2(copy, tmp)
-    tmp.replace(host)
-    return True
+def _git_ro_mounts(cwd: Path) -> list[str]:
+    """.git/config and .git/hooks read-only: hooks, core.fsmonitor, core.hooksPath or filters written in the sandbox
+    would otherwise run on the host at its next git command. Objects/refs/index stay writable (commits work)."""
+    out = []
+    git = cwd / ".git"
+    if git.is_dir():
+        (git / "hooks").mkdir(exist_ok=True)
+        for rel in ("config", "hooks"):
+            if (git / rel).exists():
+                out += ["-v", f"{git / rel}:/work/.git/{rel}:ro"]
+    return out
 
 
 def _git_identity(cwd: Path) -> list[str]:
@@ -156,10 +174,11 @@ def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
         try:
             if not d.is_dir():
                 continue
-            try:
-                deadline = float((d / ".deadline").read_text(encoding="utf-8"))
+            mtime = d.stat().st_mtime
+            try:  # capped: a sandbox cannot write a far-future deadline to keep its dir forever
+                deadline = min(float((d / ".deadline").read_text(encoding="utf-8")), mtime + 48 * 3600)
             except (OSError, ValueError):
-                deadline = d.stat().st_mtime + max_age_s
+                deadline = mtime + max_age_s
             if now > deadline:
                 _remove(d, tries=1)
         except OSError:
@@ -194,19 +213,28 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     cfg = STATE_DIR / "isolation" / run_id
     cfg.mkdir(parents=True)
     (cfg / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
-    if not tokens:  # a copy; a refreshed (rotated) token is handed back to the host by cleanup()
-        shutil.copy2(cred, cfg / ".credentials.json")
-    (cfg / "worker-settings.json").write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
+    if not tokens:
+        try:
+            _access_only_copy(cred, cfg / ".credentials.json", timeout)
+        except IsolationError:
+            _remove(cfg)
+            raise
+    settings = STATE_DIR / "isolation" / f"{run_id}.settings.json"  # mounted read-only: the worker cannot edit its hooks
+    settings.write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
     name = f"agentic-worker-{run_id}"
     uid, gid = (os.getuid(), os.getgid()) if os.name != "nt" else (1000, 1000)
     argv = [docker, "run", "--rm", "-i", "--name", name, "--init",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512",
             "--memory", "4g", "--cpus", "2",
+            # root fs read-only; writable scratch in RAM only
+            "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", f"/home/node:uid={uid},gid={gid},mode=0700",
             "-v", f"{cwd}:/work", "-w", "/work",
+            *_git_ro_mounts(cwd),
             "-v", f"{cfg}:{CONTAINER_CFG}",
             # account-synced plugins land in RAM, never on the host (and never in the credentials dir we delete)
             "--tmpfs", f"{CONTAINER_CFG}/plugins:uid={uid},gid={gid},mode=0700",
             "-v", f"{PKG_ROOT}:/opt/agentic-dev:ro",
+            "-v", f"{settings}:{SETTINGS_IN_CONTAINER}:ro",
             "-e", f"CLAUDE_CONFIG_DIR={CONTAINER_CFG}", "-e", "AGENTIC_DEV_AUTONOMY=full",
             "-e", f"AGENTIC_DEV_CLAUDE_CONFIG_DIR={CONTAINER_CFG}",
             "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/work"]
@@ -217,16 +245,13 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         argv += ["-e", k]  # by name: the value comes from this process's env, never from argv
     # --strict-mcp-config + empty config: no claude.ai connectors (mail, drive…) inside the sandbox
     argv += [WORKER_IMAGE, "timeout", "-k", "30", str(timeout), "claude", *claude_args,
-             "--settings", f"{CONTAINER_CFG}/worker-settings.json",
+             "--settings", SETTINGS_IN_CONTAINER,
              "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
     env = {k: v for k, v in environ.items() if k not in TOKEN_VARS or k in tokens}
 
     def cleanup() -> None:
-        try:
-            if not tokens:
-                _return_refreshed(cfg / ".credentials.json", cred)
-        finally:
-            _remove(cfg)
+        _remove(cfg)
+        settings.unlink(missing_ok=True)
 
     def on_timeout() -> None:
         subprocess.run([docker, "kill", name], capture_output=True, timeout=60)
@@ -263,13 +288,13 @@ def wsl_plan(claude_args: list[str], cwd: Path, timeout: int, distro: str | None
     # the guard hook runs `python3 -m agentic_dev` inside the distro: without a 3.11+ python3 it would exit 127,
     # a non-blocking hook error, and the worker would run unguarded
     try:
-        ok = subprocess.run([wsl, "-d", distro, "--exec", "python3", "-c",
+        ok = subprocess.run([wsl, "-d", distro, "--exec", GUARD_PYTHON, "-c",
                              "import sys; sys.exit(sys.version_info < (3, 11))"], capture_output=True,
                             timeout=120).returncode == 0
     except (OSError, subprocess.SubprocessError):
         ok = False
     if not ok:
-        raise IsolationError(f"la distro {distro} no tiene python3 >= 3.11 (lo necesita el guard): "
+        raise IsolationError(f"la distro {distro} no tiene {GUARD_PYTHON} >= 3.11 (lo necesita el guard): "
                              f"`wsl -d {distro} -- sudo apt install -y python3`")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     settings = STATE_DIR / "claude-worker-settings-wsl.json"

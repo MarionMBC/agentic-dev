@@ -14,11 +14,16 @@
   no los archivos.
 - El guard corre dentro del sandbox con la misma configuración que en el host: las variables `AGENTIC_DEV_*` del guard
   se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
-- Si un token se renueva adentro, las credenciales vuelven al host, así no se pierde el refresh token rotado.
+- El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
+  vence antes del `--timeout` se rechaza con instrucciones.
+- Endurecimiento: `--read-only` con tmpfs, `.git/config` y `.git/hooks` en solo lectura, settings de hooks en solo
+  lectura, y guard con `/usr/bin/python3 -I` (no se puede reemplazar plantando un paquete).
+- La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.
-- Guard: `.credentials.json` de Claude cuenta como secreto, ya sea con Read, con Grep/Glob sobre la carpeta de config,
-  con globs `.cred*` o con cat, base64, jq o python.
+- Guard: lectura de secretos analizada por segmentos y tokens. `.credentials.json` cuenta como secreto con cualquier
+  verbo, y también se bloquean Grep/Glob sobre la carpeta de config (o sus ancestros) y los filtros `*.env`/`.cred*`.
+  `cp .env.example .env` y `python x.py > .env.test` siguen permitidos.
 - `security-ai` respeta `workers.isolation`, y una `.agent/config.json` inválida da un error claro en vez de un traceback.
 - `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
 

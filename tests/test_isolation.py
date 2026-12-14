@@ -24,7 +24,9 @@ def _profile(tmp_path: Path, creds: bool = True) -> Path:
     prof = tmp_path / "profile"
     prof.mkdir()
     if creds:
-        (prof / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "x"}}', encoding="utf-8")
+        exp = int((time.time() + 8 * 3600) * 1000)
+        (prof / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "x", "refreshToken": "long-lived", "expiresAt": exp}}), encoding="utf-8")
     return prof
 
 
@@ -45,20 +47,23 @@ def test_docker_plan_mounts_only_repo_creds_copy_and_framework(tmp_path, state):
     pl = isolation.docker_plan(["-p", "--model", "m"], repo, prof, 300, environ={"PATH": "x", "GH_TOKEN": "secret"})
     argv = pl.argv
     mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
-    assert mounts[0] == f"{repo}:/work" and mounts[2].endswith(":/opt/agentic-dev:ro") and len(mounts) == 3
+    assert mounts[0] == f"{repo}:/work" and mounts[2].endswith(":/opt/agentic-dev:ro") and len(mounts) == 4
+    assert mounts[3].endswith(f":{isolation.SETTINGS_IN_CONTAINER}:ro")  # the worker cannot edit its own hooks
     cfg = Path(mounts[1].rsplit(":", 1)[0])
-    assert cfg.parent == state / "isolation" and (cfg / ".credentials.json").is_file()
-    settings = json.loads((cfg / "worker-settings.json").read_text(encoding="utf-8"))
+    assert cfg.parent == state / "isolation"
+    creds = json.loads((cfg / ".credentials.json").read_text(encoding="utf-8"))["claudeAiOauth"]
+    assert creds["accessToken"] == "x" and "refreshToken" not in creds  # access token only: nothing to rotate/steal
+    settings = json.loads(Path(mounts[3].rsplit(":", 2)[0]).read_text(encoding="utf-8"))
     hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert hook == "PYTHONPATH=/opt/agentic-dev python3 -m agentic_dev claude-hook"
-    for flag in ("--cap-drop", "--security-opt", "--pids-limit", "--memory", "--init", "--tmpfs"):
+    assert hook.startswith("/usr/bin/python3 -I -c ") and hook.endswith(" claude-hook")
+    for flag in ("--cap-drop", "--security-opt", "--pids-limit", "--memory", "--init", "--tmpfs", "--read-only"):
         assert flag in argv
     tail = argv[argv.index(isolation.WORKER_IMAGE):]
     assert tail[:6] == [isolation.WORKER_IMAGE, "timeout", "-k", "30", "300", "claude"]
     assert tail[-3:] == ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']  # no account connectors
     assert "secret" not in " ".join(argv) and "GH_TOKEN" not in " ".join(argv)
     pl.cleanup()
-    assert not cfg.exists()
+    assert not cfg.exists() and not Path(mounts[3].rsplit(":", 2)[0]).exists()
 
 
 def test_docker_plan_passes_tokens_by_name_and_skips_the_creds_copy(tmp_path, state):
@@ -168,20 +173,54 @@ def test_docker_plan_forwards_the_guard_settings_by_name(tmp_path, state):
     pl.cleanup()
 
 
-def test_refreshed_credentials_are_handed_back_to_the_host(tmp_path, state):
+def test_a_token_expiring_during_the_run_is_refused(tmp_path, state):
     prof = tmp_path / "profile"
     prof.mkdir()
-    host = prof / ".credentials.json"
-    host.write_text('{"claudeAiOauth": {"accessToken": "old", "expiresAt": 100}}', encoding="utf-8")
-    pl = isolation.docker_plan(["-p"], tmp_path, prof, 60, environ={})
-    cfg = Path([pl.argv[i + 1] for i, a in enumerate(pl.argv) if a == "-v"][1].rsplit(":", 1)[0])
-    (cfg / ".credentials.json").write_text('{"claudeAiOauth": {"accessToken": "new", "expiresAt": 200}}',
+    soon = int((time.time() + 600) * 1000)
+    (prof / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"accessToken": "x", "expiresAt": soon}}),
                                            encoding="utf-8")
+    with pytest.raises(isolation.IsolationError, match="vence"):
+        isolation.docker_plan(["-p"], tmp_path, prof, 3600, environ={})
+    assert not any((state / "isolation").iterdir())  # nothing left behind
+
+
+def test_git_config_and_hooks_are_mounted_read_only(tmp_path, state):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
+    mounts = [pl.argv[i + 1] for i, a in enumerate(pl.argv) if a == "-v"]
+    assert f"{repo / '.git' / 'config'}:/work/.git/config:ro" in mounts
+    assert f"{repo / '.git' / 'hooks'}:/work/.git/hooks:ro" in mounts
     pl.cleanup()
-    assert json.loads(host.read_text(encoding="utf-8"))["claudeAiOauth"]["accessToken"] == "new"
-    assert not cfg.exists()
-    # an older or equal copy never overwrites the host
-    assert not isolation._return_refreshed(host, host)
+
+
+def test_planted_package_in_cwd_cannot_replace_the_guard(tmp_path, monkeypatch):
+    """The sandbox hook runs `python -I -c …`: a fake agentic_dev in the repo (cwd) is never imported."""
+    import subprocess as sp
+    import sys
+    fake = tmp_path / "agentic_dev"
+    fake.mkdir()
+    (fake / "__init__.py").write_text("", encoding="utf-8")
+    (fake / "__main__.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    cmd = isolation.hook_settings(str(isolation.PKG_ROOT))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    boot = cmd.split(" -c ", 1)[1].rsplit(" claude-hook", 1)[0]
+    import shlex
+    payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": "/x/.env"}})
+    r = sp.run([sys.executable, "-I", "-c", shlex.split(boot)[0], "claude-hook"], input=payload, text=True,
+               capture_output=True, cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)})
+    assert r.returncode == 2, r.stderr
+
+
+def test_prune_caps_a_far_future_deadline(tmp_path, state):
+    stuck = state / "isolation" / "stuck"
+    stuck.mkdir(parents=True)
+    (stuck / ".deadline").write_text(str(time.time() + 10 ** 9), encoding="utf-8")
+    t = time.time() - 49 * 3600
+    os.utime(stuck, (t, t))
+    pl = isolation.docker_plan(["-p"], tmp_path, _profile(tmp_path), 60, environ={})
+    assert not stuck.exists()
+    pl.cleanup()
 
 
 def test_prune_respects_a_concurrent_run_deadline(tmp_path, state):
@@ -196,8 +235,11 @@ def test_prune_respects_a_concurrent_run_deadline(tmp_path, state):
 
 
 def test_hook_python_path_is_shell_quoted():
+    import shlex
     cmd = isolation.hook_settings("/opt/O'Brien dir")["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert cmd.startswith("PYTHONPATH='/opt/O'\"'\"'Brien dir' python3")
+    argv = shlex.split(cmd)
+    assert argv[:3] == ["/usr/bin/python3", "-I", "-c"] and argv[-1] == "claude-hook"
+    assert "'/opt/O\\'Brien dir'" in argv[3] or "\"/opt/O'Brien dir\"" in argv[3]
 
 
 def test_image_tag_tracks_the_dockerfile():
@@ -212,6 +254,14 @@ def test_image_tag_tracks_the_dockerfile():
     ("Bash", {"command": "cat ~/.claude/.cred*"}),
     ("Bash", {"command": "base64 /home/node/.claude/.credentials.json"}),
     ("Bash", {"command": "python3 -c 'print(open(\"/home/node/.claude/.credentials.json\").read())'"}),
+    ("Bash", {"command": "grep -r accessToken ~/.claude"}),
+    ("Bash", {"command": "cat ~/.claude/*.json"}),
+    ("Bash", {"command": "echo $(cat .env)"}),
+    ("Grep", {"pattern": "x", "path": "/home/node/.claude/."}),
+    ("Grep", {"pattern": "x", "path": "/"}),
+    ("Glob", {"pattern": "/home/node/.claude/*"}),
+    ("Grep", {"pattern": "x", "glob": "*.env"}),
+    ("Write", {"file_path": "/etc/agentic-dev/worker-settings.json", "content": "{}"}),
 ])
 def test_guard_blocks_credential_read_variants(tool, inp):
     assert claude_worker.hook_main(json.dumps({"tool_name": tool, "tool_input": inp})) == 2
@@ -221,6 +271,13 @@ def test_guard_blocks_credential_read_variants(tool, inp):
     ("Grep", {"pattern": "TODO", "path": "/work/src"}),
     ("Glob", {"pattern": "**/*.py"}),
     ("Bash", {"command": "cat README.md"}),
+    ("Bash", {"command": "cp .env.example .env"}),
+    ("Bash", {"command": "cp -n .env.example .env.local"}),
+    ("Bash", {"command": "python manage.py runserver --env .env"}),
+    ("Bash", {"command": "python x.py > .env.test"}),
+    ("Bash", {"command": "echo FOO=1 >> .env"}),
+    ("Grep", {"pattern": "x", "path": "~/.claude/commands"}),
+    ("Glob", {"pattern": "**/.env.example"}),
 ])
 def test_guard_allows_ordinary_searches(tool, inp):
     assert claude_worker.hook_main(json.dumps({"tool_name": tool, "tool_input": inp})) == 0
@@ -305,6 +362,7 @@ def test_worker_hook_still_allows_ordinary_json(capsys):
 
 @pytest.mark.parametrize("cfg", ["{no es json", '{"workers": null}', '{"workers": "docker"}'])
 def test_worker_isolation_survives_bad_config(tmp_path, monkeypatch, cfg):
+    monkeypatch.delenv("AGENTIC_DEV_WORKER_ISOLATION", raising=False)
     (tmp_path / ".agent").mkdir()
     (tmp_path / ".agent" / "config.json").write_text(cfg, encoding="utf-8")
     monkeypatch.delenv("AGENTIC_DEV_WORKER_ISOLATION", raising=False)
@@ -313,3 +371,11 @@ def test_worker_isolation_survives_bad_config(tmp_path, monkeypatch, cfg):
     else:
         with pytest.raises(isolation.IsolationError, match="config.json"):
             cli._worker_isolation(tmp_path)
+
+
+def test_explicit_isolation_flag_ignores_a_broken_config(tmp_path):
+    (tmp_path / ".agent").mkdir()
+    (tmp_path / ".agent" / "config.json").write_bytes(b"\xff\xfe no utf8")
+    assert cli._worker_isolation(tmp_path, "docker")[0] == "docker"
+    with pytest.raises(isolation.IsolationError):
+        cli._worker_isolation(tmp_path)

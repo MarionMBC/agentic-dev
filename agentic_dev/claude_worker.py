@@ -90,10 +90,10 @@ def hook_main(stdin_text: str) -> int:
         path = str(inp.get("file_path") or inp.get("path") or "")
         hit = guard.classify("read_file", {"path": path})
         if not hit and tool != "Read":
-            # a search rooted at a Claude config dir, or filtered to a secret file name, reads the secret
+            # a search whose tree contains a Claude config dir, or filtered to a secret file name, reads the secret
             filt = str((inp.get("pattern") if tool == "Glob" else inp.get("glob")) or "")
-            if _is_config_dir(path) or (filt and guard.classify("read_file", {"path": filt.split("/")[-1]})) \
-                    or re.search(r"\.cred", filt, re.I):
+            root = re.split(r"[*?\[{]", filt.replace("\\", "/"), maxsplit=1)[0].rsplit("/", 1)[0] if tool == "Glob" else ""
+            if _covers_config_dir(path) or (root and _covers_config_dir(root)) or _SECRET_FILTER.search(filt):
                 hit = ("read-secrets", path or filt)
         if hit:
             deny = hit
@@ -110,15 +110,35 @@ def hook_main(stdin_text: str) -> int:
     return 0
 
 
-def _is_config_dir(path: str) -> bool:
-    """The Claude config dir holds .credentials.json: a whole-dir Grep/Glob there is a secrets read."""
+_SECRET_FILTER = re.compile(r"(^|[*/{,])\.(env(?!\.(example|sample|template|dist)\b)|cred)", re.I)
+
+
+def _config_dirs() -> list[str]:
+    dirs = [os.environ.get(k, "") for k in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR")]
+    home = Path.home()
+    try:
+        dirs += [str(p) for p in home.glob(".claude*") if p.is_dir()]
+    except OSError:
+        pass
+    dirs += [str(home / ".claude"), "/home/node/.claude"]
+    return [_norm_path(d) for d in dirs if d]
+
+
+def _norm_path(p: str) -> str:
+    import posixpath
+    p = os.path.expanduser(p).replace("\\", "/")
+    return posixpath.normpath(p).lower() if os.name == "nt" else posixpath.normpath(p)
+
+
+def _covers_config_dir(path: str) -> bool:
+    """True when a search rooted at `path` reaches a Claude config dir's top level, where .credentials.json lives:
+    the dir itself or any ancestor (/, /home, ~). Its subdirs (commands/, skills/) stay searchable; relative paths
+    resolve against cwd (the repo)."""
     if not path:
         return False
-    norm = path.replace("\\", "/").rstrip("/")
-    cfgs = [os.environ.get(k, "") for k in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR")]
-    if any(c and norm.lower() == c.replace("\\", "/").rstrip("/").lower() for c in cfgs):
-        return True
-    return re.search(r"(^|/)\.claude[\w-]*$", norm, re.I) is not None or norm in ("~", "/home/node")
+    rooted = re.match(r"^([\\/~]|[A-Za-z]:)", path)  # POSIX-rooted paths count too (Windows 3.13+ isabs says no)
+    p = _norm_path(path if rooted else os.path.join(os.getcwd(), path))
+    return any(p == d or d.startswith(p.rstrip("/") + "/") for d in _config_dirs())
 
 
 def _settings_file() -> Path:
@@ -217,7 +237,7 @@ def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int,
     try:
         out, err = p.communicate(input=prompt, timeout=timeout)
         return p.returncode, out or "", err or ""
-    except subprocess.TimeoutExpired:
+    except BaseException as e:  # timeout, Ctrl+C or a crash: never leave the sandbox (or wsl.exe) running
         if on_timeout:  # the sandbox (container) outlives its client process: stop it first
             try:
                 on_timeout()
@@ -228,6 +248,8 @@ def _run(cmd: list[str], cwd: Path, env: dict, prompt: str, timeout: int,
             p.communicate(timeout=30)
         except Exception:
             pass
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
         return 124, "", f"TIMEOUT tras {timeout}s (arbol de procesos terminado)"
 
 
@@ -247,16 +269,9 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
             pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro)
         except iso.IsolationError as e:
             raise WorkerError(str(e)) from e
-        done = False
-        try:  # host deadline a bit past the in-sandbox `timeout`, which ends the worker first
+        try:  # host deadline a bit past the in-sandbox `timeout`; _run stops the sandbox on timeout/Ctrl+C/crash
             code, out, err = _run(pl.argv, pl.cwd, pl.env, prompt, timeout + 90, on_timeout=pl.on_timeout)
-            done = True
         finally:
-            if not done:  # Ctrl+C or a crash: the container outlives its client, stop it before deleting its files
-                try:
-                    pl.on_timeout()
-                except Exception:
-                    pass
             pl.cleanup()
     secs = round(time.time() - start, 1)
     parsed: dict = {}

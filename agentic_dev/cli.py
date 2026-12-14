@@ -549,10 +549,13 @@ def _worker_isolation(root: Path, flag: str | None = None) -> tuple[str, str | N
     """(mode, wsl distro) for a headless worker: flag > env > .agent/config.json `workers`."""
     try:
         wcfg = gates.load_config(root).get("workers") or {}
-    except (json.JSONDecodeError, AttributeError, OSError) as e:
-        raise isolation.IsolationError(f".agent/config.json inválido: {e}") from e
-    if not isinstance(wcfg, dict):
-        raise isolation.IsolationError(".agent/config.json: `workers` debe ser un objeto")
+        if not isinstance(wcfg, dict):
+            raise ValueError("`workers` debe ser un objeto")
+    except (ValueError, AttributeError, OSError) as e:  # JSON/Unicode errors are ValueError
+        if flag:  # an explicit --isolation does not need the config
+            wcfg = {}
+        else:
+            raise isolation.IsolationError(f".agent/config.json inválido: {e}") from e
     return (isolation.resolve_mode(flag, wcfg),
             os.environ.get("AGENTIC_DEV_WSL_DISTRO") or wcfg.get("wsl_distro"))
 

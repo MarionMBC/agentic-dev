@@ -4,6 +4,7 @@ import datetime as dt
 import importlib.util
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -126,7 +127,9 @@ def test_autonomy_ignores_marker_inside_tool_results(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("prompt,flow,cli", [("/agentic-dev arregla X", "v2", "agentic-dev task advance"),
-                                             ("/agentic-dev-v1 arregla X", "v1", "agentic-dev-v1 task advance")])
+                                             ("/agentic-dev-v1 arregla X", "v1", "agentic-dev-v1 task advance"),
+                                             ("/agentic-dev:agentic-dev arregla X", "v2", "agentic-dev task advance"),
+                                             ("/agentic-dev:agentic-dev-v1 X", "v1", "agentic-dev-v1 task advance")])
 def test_autonomy_flows(tmp_path, monkeypatch, prompt, flow, cli):
     mod = _load_autonomy()
     out = json.loads(_run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "b", "prompt": prompt}))
@@ -136,10 +139,17 @@ def test_autonomy_flows(tmp_path, monkeypatch, prompt, flow, cli):
     assert info["flow"] == flow and info["since"]
 
 
-def test_autonomy_from_user_command_in_transcript(tmp_path, monkeypatch):
+def test_autonomy_ignores_lookalike_commands(tmp_path, monkeypatch):
+    mod = _load_autonomy()
+    for prompt in ("/agentic-devx hola", "/agentic-dev-v10 x", "/otro:agentic-dev x", "di /agentic-dev"):
+        assert mod._invoked(prompt) is None, prompt
+
+
+@pytest.mark.parametrize("cmd", ["/agentic-dev", "/agentic-dev:agentic-dev"])
+def test_autonomy_from_user_command_in_transcript(tmp_path, monkeypatch, cmd):
     mod = _load_autonomy()
     tp = tmp_path / "t.jsonl"
-    ev = {"type": "user", "message": {"role": "user", "content": "<command-name>/agentic-dev</command-name> x"}}
+    ev = {"type": "user", "message": {"role": "user", "content": f"<command-name>{cmd}</command-name> x"}}
     tp.write_text(json.dumps(ev) + "\n", encoding="utf-8")
     out = _run_autonomy(mod, monkeypatch, tmp_path, {"session_id": "c", "prompt": "sigue", "transcript_path": str(tp)})
     assert "MODO AUTÓNOMO agentic-dev V2" in out
@@ -309,7 +319,16 @@ def test_autonomy_hook_uses_absolute_python(tmp_path):
 
 def test_v1_shim_ignores_cwd_package():
     for name in claude_setup.BIN_FILES:
-        assert "python -P -m agentic_dev" in (claude_setup.SRC / name).read_text(encoding="utf-8")
+        assert "python -P -m agentic_dev" in (claude_setup.PKG_ROOT / name).read_text(encoding="utf-8")
+
+
+def test_shipped_claude_files_have_no_personal_paths():
+    """The plugin (claude/) and the V1 shims run on any machine: no hard-coded home directory."""
+    files = [*claude_setup.SRC.rglob("*.md"), *claude_setup.SRC.rglob("*.py"), *claude_setup.SRC.rglob("*.json"),
+             *(claude_setup.PKG_ROOT / n for n in claude_setup.BIN_FILES)]
+    offenders = [str(f) for f in files if "results" not in f.parts and re.search(
+        r"[A-Za-z]:[\\/]Users[\\/]|/home/[a-z]|/Users/[A-Za-z]", f.read_text(encoding="utf-8", errors="replace"))]
+    assert offenders == []
 
 
 def test_merge_settings_refreshes_stale_hook_command(tmp_path):

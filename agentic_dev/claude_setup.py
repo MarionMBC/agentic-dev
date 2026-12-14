@@ -12,7 +12,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .util import which
@@ -212,24 +214,167 @@ def merge_otel(settings: dict, endpoint: str) -> list[str]:
     return [f"OTel → {want['OTEL_EXPORTER_OTLP_ENDPOINT']}"]
 
 
+PLUGIN_NAME = "agentic-dev"
+# MCP servers offered by `install-claude --mcp` (opt-in: each one adds tools to every session's context).
+# Versions >= 7 days old when chosen (2026-12). Firebase uses the account of `firebase login`.
+MCP_SERVERS = {
+    "playwright": ["npx", "-y", "@playwright/mcp@0.0.86"],
+    "context7": ["npx", "-y", "@upstash/context7-mcp@4.9.6"],
+    "firebase": ["npx", "-y", "firebase-tools@15.38.1", "mcp"],
+}
+
+
+def _plugin_keys(d) -> list[str]:
+    return [str(k) for k in (d if isinstance(d, dict) else {}) if str(k).split("@", 1)[0] == PLUGIN_NAME]
+
+
+def plugin_state(settings: dict, profile: Path) -> str:
+    """"active" (enabled and installed for the user), "broken" (enabled but not installed: the profile would be left
+    without hooks/commands) or "off". Project/managed enablement is out of scope: those settings live elsewhere."""
+    enabled = [k for k in _plugin_keys(settings.get("enabledPlugins")) if settings["enabledPlugins"][k]]
+    if not enabled:
+        return "off"
+    try:
+        installed = json.loads((profile / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        installed = {}
+    plugins = installed.get("plugins") if isinstance(installed, dict) else None
+    for k in enabled:
+        entries = (plugins or {}).get(k) or []
+        if any(isinstance(e, dict) and e.get("scope", "user") == "user" for e in entries):
+            return "active"
+    return "broken"
+
+
+def plugin_enabled(settings: dict, profile: Path) -> bool:
+    return plugin_state(settings, profile) == "active"
+
+
+def unmerge_settings(settings: dict) -> list[str]:
+    """Remove the classic agentic-dev hooks (the plugin brings its own). Returns the changes made."""
+    hooks = settings.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    changes = []
+    for event, needle in NEEDLES.items():
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        kept = []
+        for g in groups:
+            inner = g.get("hooks") if isinstance(g, dict) else None
+            if isinstance(inner, list):
+                rest = [h for h in inner if not (isinstance(h, dict) and needle in str(h.get("command", "")))]
+                if len(rest) != len(inner):
+                    changes.append(f"hook clásico {event} quitado (lo trae el plugin)")
+                if not rest:
+                    continue
+                g = {**g, "hooks": rest}
+            kept.append(g)
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event)
+    if not hooks:
+        settings.pop("hooks")
+    return changes
+
+
+def _retire_classic_files(profile: Path, check: bool) -> list[str]:
+    """Classic copies shadow the plugin's /agentic-dev: move them aside (reversible), never delete."""
+    lines = []
+    for dst_rel in FILES.values():
+        f = profile / dst_rel
+        if f.is_file():
+            if not check:
+                bak = f.with_name(f.name + ".pre-plugin.bak")
+                if bak.exists():  # keep the first copy: it may hold the user's own edits
+                    bak = f.with_name(f"{f.name}.pre-plugin.{time.strftime('%Y%m%d%H%M%S')}.bak")
+                f.replace(bak)
+            lines.append(f"{profile}: {'duplicado con el plugin' if check else 'apartado (.pre-plugin.bak)'} {dst_rel}")
+    return lines
+
+
+def _claude_env(profile: Path) -> dict:
+    """Env that points `claude mcp` at this profile. ~/.claude is the default (its user config is ~/.claude.json)."""
+    env = dict(os.environ)
+    if profile.resolve() == (Path.home() / ".claude").resolve():
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(profile)
+    return env
+
+
+def _cmd_exe() -> str:
+    """cmd.exe from the OS (GetSystemDirectoryW), not from env vars: it is persisted into the MCP config."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, 260)
+    return str(Path(buf.value if n else r"C:\Windows\System32") / "cmd.exe")
+
+
+def install_mcp(names: list[str], check: bool = False) -> list[str]:
+    """`claude mcp add --scope user` for each requested server in every profile; never replaces an existing one."""
+    unknown = [n for n in names if n not in MCP_SERVERS]
+    if unknown or not names:
+        return [f"MCP desconocido: {', '.join(unknown) or '(vacío)'} (opciones: {', '.join(MCP_SERVERS)})"]
+    claude = which("claude")
+    if not _safe_exe(claude):  # on Windows `which` also searches cwd: a planted claude.cmd must not run
+        return ["claude no está en el PATH (o solo en la carpeta actual): no se configuraron MCP"]
+    lines = []
+    for prof in profiles():
+        env = _claude_env(prof)
+        for name in names:
+            try:  # cwd = profile: `mcp get` must not pick up a project/local server of the caller's repo
+                got = subprocess.run([claude, "mcp", "get", name], capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace", env=env, timeout=120, cwd=prof)
+                if got.returncode == 0 and re.search(r"Scope:\s*User", got.stdout, re.I):
+                    continue  # already configured for the user (by us or by hand): never replaced
+                if check:
+                    lines.append(f"{prof}: falta MCP {name}")
+                    continue
+                cmd = MCP_SERVERS[name]
+                if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
+                    cmd = [_cmd_exe(), "/c", *cmd]
+                r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", env=env, timeout=120, cwd=prof)
+            except subprocess.TimeoutExpired:
+                lines.append(f"{prof}: MCP {name} FALLÓ: claude mcp no respondió en 120 s")
+                continue
+            lines.append(f"{prof}: MCP {name} " + ("agregado" if r.returncode == 0 else
+                                                   f"FALLÓ: {(r.stderr or r.stdout).strip()[-200:]}"))
+    return lines
+
+
 def install(check: bool = False, otel: str | None = None) -> list[str]:
     lines = []
     bd = bin_dir()
     for rel in BIN_FILES:
-        if _sync(SRC / rel, bd / Path(rel).name, check):
+        if _sync(PKG_ROOT / rel, bd / Path(rel).name, check):
             lines.append(f"{bd}: {'difiere' if check else 'instalado'} {Path(rel).name}")
     for prof in profiles():
-        for src_rel, dst_rel in FILES.items():
-            if _sync(SRC / src_rel, prof / dst_rel, check):
-                lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         sp = prof / "settings.json"
         try:
             settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
         except json.JSONDecodeError as e:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
+        state = plugin_state(settings, prof)
+        if state == "broken":
+            lines.append(f"{prof}: el plugin {PLUGIN_NAME} está habilitado pero no instalado; se usa la instalación clásica")
+        via_plugin = state == "active"
+        if via_plugin and not _safe_exe(which("agentic-dev")):
+            # the plugin's hooks call bare `agentic-dev`: without it on PATH they fail with 127 (non-blocking) and
+            # the guard is off. Keep the classic hooks (absolute path) until the CLI is reachable.
+            lines.append(f"{prof}: plugin activo pero `agentic-dev` no está en el PATH: se mantiene la instalación "
+                         "clásica para que el guard siga activo")
+            via_plugin = False
+        if not via_plugin:
+            for src_rel, dst_rel in FILES.items():
+                if _sync(SRC / src_rel, prof / dst_rel, check):
+                    lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         try:
-            changes = merge_settings(settings, prof)
+            changes = unmerge_settings(settings) if via_plugin else merge_settings(settings, prof)
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue
@@ -239,9 +384,11 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
             except ValueError as e:  # hooks/commands still installed; only the OTel part is refused
                 lines.append(f"{prof}: OTel no aplicado: {e}")
         if changes:
-            lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
+            lines.append(f"{prof}: {'pendiente' if check else 'aplicado'}: " + ", ".join(changes))
             if not check:
                 _write_settings(sp, settings)
+        if via_plugin:  # after settings: a failed write must not leave a classic hook pointing at a moved script
+            lines += _retire_classic_files(prof, check)
     if not profiles():
         lines.append("sin perfiles de Claude Code (~/.claude)")
     return lines or ["todo al día"]

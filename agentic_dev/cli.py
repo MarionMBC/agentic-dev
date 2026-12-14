@@ -594,7 +594,7 @@ def cmd_claude_hook(a) -> int:
 
 def cmd_cc_hook(a) -> int:
     from . import cc_hooks
-    return cc_hooks.main(a.kind, _stdin_utf8())
+    return cc_hooks.main(a.kind, _stdin_utf8(), getattr(a, "script", None))
 
 
 def _panel_refresh(root: Path | None = None) -> None:
@@ -819,9 +819,18 @@ def cmd_install_claude(a) -> int:
         except ValueError as e:
             print(e)
             return 2
+    mcp = [n.strip() for n in (a.mcp or "").split(",") if n.strip()]
+    bad = [n for n in mcp if n not in claude_setup.MCP_SERVERS]
+    if a.mcp is not None and (bad or not mcp):  # validate before touching any profile
+        print(f"MCP desconocido: {', '.join(bad) or '(vacío)'} (opciones: {', '.join(claude_setup.MCP_SERVERS)})")
+        return 2
     lines = claude_setup.install(check=a.check, otel=a.otel)
+    if mcp:
+        lines = [x for x in lines if x != "todo al día"] + claude_setup.install_mcp(mcp, check=a.check) or ["todo al día"]
     for line in lines:
         print(line)
+    if any("FALLÓ" in x for x in lines):
+        return 1
     return 1 if a.check and lines != ["todo al día"] else 0
 
 
@@ -857,6 +866,21 @@ def cmd_costs(a) -> int:
     rep = costs.summary(days=max(1, a.days))
     print(json.dumps(rep, indent=2, ensure_ascii=False) if a.json else costs.summary_markdown(rep))
     return 1 if rep.get("error") else 0
+
+
+def cmd_where(a) -> int:
+    """Framework paths for commands/agents that must not hard-code a user's home (plugin installs)."""
+    root = Path(__file__).resolve().parents[1]
+    if a.skill is not None:
+        name = a.skill if a.skill.startswith("agentic-") else f"agentic-{a.skill}"
+        p = root / "hermes" / "skills" / "agentic-dev" / name / "SKILL.md"
+        if not re.fullmatch(r"agentic-[a-z-]+", name) or not p.is_file():
+            print(f"skill desconocida: {a.skill}")
+            return 1
+        print(p.as_posix())
+        return 0
+    print(root.as_posix())
+    return 0
 
 
 def cmd_doctor(a) -> int:
@@ -972,7 +996,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sp.add_parser("claude-hook", help="(interno) hook PreToolUse de los workers Claude").set_defaults(fn=cmd_claude_hook)
     p = sp.add_parser("cc-hook", help="(interno) hooks de la sesión orquestadora de Claude Code (PreToolUse/Stop)")
-    p.add_argument("kind", choices=["pretool", "stop"])
+    p.add_argument("kind", choices=["pretool", "stop", "autonomy"])
+    p.add_argument("--script", help="(autonomy) ruta del hook; el plugin pasa ${CLAUDE_PLUGIN_ROOT}/hooks/agentic-autonomy.py")
     p.set_defaults(fn=cmd_cc_hook)
 
     p = sp.add_parser("panel", help="panel HTML de features/fixes/workers de todos los repos")
@@ -1070,6 +1095,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sp.add_parser("install-claude", help="comandos /agentic-dev(-v1), subagentes reviewer y hooks en los perfiles de Claude Code")
     p.add_argument("--check", action="store_true", help="solo reportar diferencias (exit 1 si hay)")
+    p.add_argument("--mcp", metavar="playwright,context7,firebase",
+                   help="agregar servidores MCP (versiones fijadas, scope user, todos los perfiles); nunca reemplaza uno existente")
     p.add_argument("--otel", metavar="ENDPOINT|off",
                    help="exportar métricas/eventos de costo de Claude Code por OTLP http/protobuf (p. ej. "
                         "http://localhost:4318); `off` quita lo que agregó agentic-dev")
@@ -1081,6 +1108,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_costs)
     sp.add_parser("doctor", help="verificar instalación").set_defaults(fn=cmd_doctor)
+    p = sp.add_parser("where", help="ruta del framework, o de la SKILL.md de un rol (--skill orchestrator)")
+    p.add_argument("--skill")
+    p.set_defaults(fn=cmd_where)
 
     p = sp.add_parser("run", help="lanzar Hermes con el orquestador en el repo actual")
     p.add_argument("request")

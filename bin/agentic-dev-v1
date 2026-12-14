@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# agentic-dev V1.0 (congelado, tag v1.0.0) — worktree $AGENTIC_DEV_V1_ROOT (por defecto ~/agentic-dev-v1).
+# Instalado por `agentic-dev install-claude`.
+# -P: no anteponer el cwd a sys.path (desde el repo V2, `python -m agentic_dev` importaría la V2).
+root="${AGENTIC_DEV_V1_ROOT:-$HOME/agentic-dev-v1}"
+sep=":"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) sep=";"; command -v cygpath >/dev/null && root="$(cygpath -m "$root")";; esac
+export PYTHONPATH="$root${PYTHONPATH:+$sep$PYTHONPATH}"
+export AGENTIC_DEV_FLOW=v1
+exec python -P -m agentic_dev "$@"

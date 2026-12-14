@@ -7,3 +7,6 @@ dist/
 .agent/
 .pytest_cache/
 uv.lock
+
+# claude plugin eval output (reports, traces)
+claude/evals/results/

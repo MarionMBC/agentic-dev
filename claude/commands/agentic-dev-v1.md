@@ -1,17 +1,18 @@
 ---
-description: [V1.0 congelado] Pipeline agentic-dev (spec → plan → implement → test → review → security → visual → artifact) orquestado desde Claude Code, o delegado a Hermes
+description: "[V1.0 congelado] Pipeline agentic-dev (spec → plan → implement → test → review → security → visual → artifact) orquestado desde Claude Code, o delegado a Hermes"
 argument-hint: <pedido> | hermes <pedido> | status | panel
 ---
 
 Pedido: $ARGUMENTS
 
-> **Flujo V1.0 (congelado, tag `v1.0.0`, 2026-12-13).** Código y skills en el worktree `C:/Users/Mario/agentic-dev-v1`
-> (no editar: es la referencia). En este flujo, TODO comando `agentic-dev <sub>` — en este archivo y en cada SKILL.md
+> **Flujo V1.0 (congelado, tag `v1.0.0`, 2026-12-13).** Código y skills en el worktree `~/agentic-dev-v1`,
+> o en `$AGENTIC_DEV_V1_ROOT` si está definida (no editar: es la referencia). Abajo, `~/agentic-dev-v1` es
+> esa carpeta; Read necesita la ruta absoluta (expande `~` con `echo ~` o lee la variable). En este flujo, TODO comando `agentic-dev <sub>` — en este archivo y en cada SKILL.md
 > que leas — se ejecuta como **`agentic-dev-v1 <sub>`** (mismo CLI 0.1.0, mismo formato de `.agent/`). El flujo nuevo
 > es `/agentic-dev`. Limitación: `hermes` (modo delegado) usa las skills registradas en Hermes, que son las de la V2.
 
 Eres el orquestador de **agentic-dev** en esta terminal (el mismo rol que cumple Hermes). El framework vive en
-`C:/Users/Mario/agentic-dev-v1`; el CLI `agentic-dev-v1` gobierna el estado de las tareas.
+`~/agentic-dev-v1`; el CLI `agentic-dev-v1` gobierna el estado de las tareas.
 
 ## 0. Modos según el argumento
 - `status` → `agentic-dev status` y resume. Fin.
@@ -20,17 +21,17 @@ Eres el orquestador de **agentic-dev** en esta terminal (el mismo rol que cumple
   orquestador) y reporta lo que devuelva. Fin.
 - Vacío → pregunta qué tarea quiere.
 - Problema abierto de matemática/CS teórica (P vs NP, Riemann, una conjetura) → tarea `--research`: sigue abajo
-  y además Read `C:/Users/Mario/agentic-dev-v1/hermes/skills/agentic-dev/agentic-research/SKILL.md`. No se rechaza
+  y además Read `~/agentic-dev-v1/hermes/skills/agentic-dev/agentic-research/SKILL.md`. No se rechaza
   el pedido; se ataca con el pipeline de investigación y se reporta el veredicto honesto.
 - Cualquier otro texto → el pedido de trabajo: sigue abajo.
 
 ## 1. Cargar el procedimiento
-Lee y sigue al pie de la letra `C:/Users/Mario/agentic-dev-v1/hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md`.
+Lee y sigue al pie de la letra `~/agentic-dev-v1/hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md`.
 Está escrito para Hermes; tradúcelo así:
 
 | En la skill (Hermes) | Aquí (Claude Code) |
 |---|---|
-| `skill_view('agentic-<rol>')` | Read `C:/Users/Mario/agentic-dev-v1/hermes/skills/agentic-dev/agentic-<rol>/SKILL.md` |
+| `skill_view('agentic-<rol>')` | Read `~/agentic-dev-v1/hermes/skills/agentic-dev/agentic-<rol>/SKILL.md` |
 | `delegate_task` (subagente) | tool `Agent` con el goal/context de la plantilla; el rol va en el prompt, que primero lea esa SKILL.md |
 | trabajo pesado a Opus | `agentic-dev claude "<encargo>" --task T --label <rol>` sigue disponible, o un `Agent` con model opus |
 | terminal | Bash/PowerShell |

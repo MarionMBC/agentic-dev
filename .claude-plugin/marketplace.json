@@ -1,0 +1,14 @@
+{
+  "name": "agentic-dev",
+  "owner": {
+    "name": "MarionMBC"
+  },
+  "description": "Marketplace de agentic-dev: pipeline agentic de desarrollo (spec → review → security → visual QA → artifact) para Claude Code.",
+  "plugins": [
+    {
+      "name": "agentic-dev",
+      "source": "./claude",
+      "description": "Pipeline agentic-dev para Claude Code: /agentic-dev, subagentes reviewer y security-reviewer, hooks de guard y autonomía (requiere el CLI agentic-dev)."
+    }
+  ]
+}

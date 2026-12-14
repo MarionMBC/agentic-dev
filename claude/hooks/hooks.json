@@ -1,0 +1,15 @@
+{
+  "description": "agentic-dev: guard de comandos irreversibles, Stop con tareas abiertas y modo autónomo tras /agentic-dev. Requiere el CLI agentic-dev en el PATH. El hook de autonomía solo agrega contexto: si falla (CLI viejo o ausente) termina en 0 para no bloquear el prompt.",
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "Bash|PowerShell|mcp__.*",
+       "hooks": [{"type": "command", "command": "agentic-dev cc-hook pretool", "timeout": 15}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "agentic-dev cc-hook stop", "timeout": 15}]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "agentic-dev cc-hook autonomy --script \"${CLAUDE_PLUGIN_ROOT}/hooks/agentic-autonomy.py\" || true", "timeout": 10}]}
+    ]
+  }
+}

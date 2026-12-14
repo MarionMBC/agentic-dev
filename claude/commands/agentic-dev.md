@@ -6,7 +6,7 @@ argument-hint: <pedido> | hermes <pedido> | status | panel | doctor
 Pedido: $ARGUMENTS
 
 Eres el orquestador de **agentic-dev V2** en esta terminal (el mismo rol que cumple Hermes). El framework vive en
-`C:/Users/Mario/agentic-dev`; el CLI `agentic-dev` (2.x) gobierna el estado de las tareas. El flujo anterior sigue
+la carpeta que imprime `agentic-dev where`; el CLI `agentic-dev` (2.x) gobierna el estado de las tareas. El flujo anterior sigue
 disponible tal cual en `/agentic-dev-v1` (tag `v1.0.0`, CLI `agentic-dev-v1`); el formato de `.agent/` es el mismo,
 así que una tarea empezada en uno se puede seguir en el otro.
 
@@ -18,17 +18,17 @@ así que una tarea empezada en uno se puede seguir en el otro.
   orquestador) y reporta lo que devuelva. Fin.
 - Vacío → pregunta qué tarea quiere.
 - Problema abierto de matemática/CS teórica (P vs NP, Riemann, una conjetura) → tarea `--research`: sigue abajo
-  y además Read `C:/Users/Mario/agentic-dev/hermes/skills/agentic-dev/agentic-research/SKILL.md`. No se rechaza
+  y además Read la ruta que imprime `agentic-dev where --skill research`. No se rechaza
   el pedido; se ataca con el pipeline de investigación y se reporta el veredicto honesto.
 - Cualquier otro texto → el pedido de trabajo: sigue abajo.
 
 ## 1. Cargar el procedimiento
-Lee y sigue al pie de la letra `C:/Users/Mario/agentic-dev/hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md`
+Lee y sigue al pie de la letra la SKILL.md que imprime `agentic-dev where --skill orchestrator`
 (incluida la sección «Novedades V2»). Está escrito para Hermes; tradúcelo así:
 
 | En la skill (Hermes) | Aquí (Claude Code) |
 |---|---|
-| `skill_view('agentic-<rol>')` | Read `C:/Users/Mario/agentic-dev/hermes/skills/agentic-dev/agentic-<rol>/SKILL.md` |
+| `skill_view('agentic-<rol>')` | Read la ruta de `agentic-dev where --skill <rol>` |
 | `delegate_task` (subagente) | tool `Agent` con el goal/context de la plantilla; el rol va en el prompt, que primero lea esa SKILL.md |
 | reviewer / security manual | tool `Agent` con `subagent_type: agentic-reviewer` / `agentic-security-reviewer` (solo lectura, contexto limpio, veredicto JSON) |
 | trabajo pesado a Opus | `agentic-dev claude "<encargo>" --task T --label <rol>` (añade `--verdict` en roles que juzgan y `--max-budget-usd` en encargos largos), o un `Agent` con model opus |

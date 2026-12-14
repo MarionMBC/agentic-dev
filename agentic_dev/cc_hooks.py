@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -155,8 +157,26 @@ def stop(stdin_text: str) -> int:
     return 0
 
 
-def main(kind: str, stdin_text: str) -> int:
+AUTONOMY_SCRIPT = Path(__file__).resolve().parents[1] / "claude" / "hooks" / "agentic-autonomy.py"
+
+
+def autonomy(stdin_text: str, script: Path | None = None) -> int:
+    """UserPromptSubmit for the plugin: run the autonomy hook with this CLI's interpreter (never a bare `python`,
+    which on Windows can be the Store alias that silently does nothing)."""
+    script = script or AUTONOMY_SCRIPT
+    if not script.is_file():
+        return 0
+    env = {**os.environ, "AGENTIC_DEV_ROOT": str(Path(__file__).resolve().parents[1])}
+    p = subprocess.run([sys.executable, "-I", str(script)], input=stdin_text, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=10, env=env)
+    sys.stdout.write(p.stdout)
+    return 0
+
+
+def main(kind: str, stdin_text: str, script: str | None = None) -> int:
     try:
+        if kind == "autonomy":
+            return autonomy(stdin_text, Path(script) if script else None)
         return {"pretool": pretool, "stop": stop}[kind](stdin_text)
     except Exception:
         return 0

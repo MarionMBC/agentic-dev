@@ -216,7 +216,7 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
     lines = []
     bd = bin_dir()
     for rel in BIN_FILES:
-        if _sync(SRC / rel, bd / Path(rel).name, check):
+        if _sync(PKG_ROOT / rel, bd / Path(rel).name, check):
             lines.append(f"{bd}: {'difiere' if check else 'instalado'} {Path(rel).name}")
     for prof in profiles():
         for src_rel, dst_rel in FILES.items():

@@ -22,9 +22,25 @@ MARK_V2 = "<command-name>/agentic-dev</command-name>"
 MARK_V1 = "<command-name>/agentic-dev-v1</command-name>"
 POLICY = Path.home() / ".agentic-dev" / "policy.json"
 FLAGS = Path.home() / ".agentic-dev" / "sessions"
+
+
+def _repo_root() -> Path:
+    """agentic-dev checkout: AGENTIC_DEV_ROOT (set by `agentic-dev cc-hook autonomy`), the importable package's repo,
+    or the documented default clone (~/agentic-dev). No user-specific path is hard-coded."""
+    env = os.environ.get("AGENTIC_DEV_ROOT")
+    if env:
+        return Path(env)
+    try:
+        import agentic_dev  # noqa: PLC0415 — only importable when run with the CLI's interpreter
+        return Path(agentic_dev.__file__).resolve().parents[1]
+    except ImportError:
+        return Path.home() / "agentic-dev"
+
+
+_ORCH = "hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md"
 SKILL = {
-    "v2": "C:/Users/Mario/agentic-dev/hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md",
-    "v1": "C:/Users/Mario/agentic-dev-v1/hermes/skills/agentic-dev/agentic-orchestrator/SKILL.md",
+    "v2": (_repo_root() / _ORCH).as_posix(),
+    "v1": (Path(os.environ.get("AGENTIC_DEV_V1_ROOT") or Path.home() / "agentic-dev-v1") / _ORCH).as_posix(),
 }
 CLI = {"v2": "agentic-dev", "v1": "agentic-dev-v1"}
 

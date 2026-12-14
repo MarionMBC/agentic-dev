@@ -11,14 +11,15 @@ import pytest
 
 from agentic_dev import claude_setup, claude_worker, costs, panel
 
-DAILY = {"daily": [{"period": "2026-12-13", "totalCost": 12.5,
+# shapes of `ccusage claude daily|session --json` (20.1.2), trimmed
+DAILY = {"daily": [{"date": "2026-12-13", "totalCost": 12.5,
                     "modelBreakdowns": [{"modelName": "claude-opus-5-5", "cost": 12.0},
                                         {"modelName": "claude-haiku-5-5", "cost": 0.5}]}],
          "totals": {"totalCost": 12.5}}
-SESSIONS = {"session": [{"period": "s-task", "totalCost": 3.0, "modelsUsed": ["claude-opus-5-5"],
-                         "metadata": {"lastActivity": "2026-12-13T10:00:00Z"}, "totalTokens": 10},
-                        {"period": "s-worker", "totalCost": 1.0, "modelsUsed": ["claude-opus-5-5"]},
-                        {"period": "s-other", "totalCost": 9.0, "modelsUsed": ["claude-opus-5-5"]}],
+SESSIONS = {"sessions": [{"sessionId": "s-task", "totalCost": 3.0, "modelsUsed": ["claude-opus-5-5"],
+                          "lastActivity": "2026-12-13T10:00:00Z", "projectPath": "C--repo", "totalTokens": 10},
+                         {"sessionId": "s-worker", "totalCost": 1.0, "modelsUsed": ["claude-opus-5-5"]},
+                         {"sessionId": "s-other", "totalCost": 9.0, "modelsUsed": ["claude-opus-5-5"]}],
             "totals": {"totalCost": 13.0}}
 
 
@@ -46,7 +47,7 @@ def test_ccusage_runs_pinned_offline_over_all_profiles(tmp_path, monkeypatch):
     out = costs.ccusage("daily", since="2026-12-10", dirs=[a, b])
     assert out["totals"]["totalCost"] == 12.5
     call = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
-    assert call["argv"][:5] == ["-y", f"ccusage@{costs.CCUSAGE_PIN}", "daily", "--json", "--offline"]
+    assert call["argv"][:6] == ["-y", f"ccusage@{costs.CCUSAGE_PIN}", "claude", "daily", "--json", "--offline"]
     assert call["argv"][-2:] == ["--since", "20261210"] and call["dirs"] == f"{a},{b}"
 
 
@@ -55,6 +56,10 @@ def test_ccusage_errors_are_reported(tmp_path, monkeypatch):
     script.write_text("import sys; print('boom', file=sys.stderr); sys.exit(3)\n", encoding="utf-8")
     monkeypatch.setattr(costs, "_npx", lambda arg="": [sys.executable, str(script)])
     assert costs.ccusage("daily", dirs=[tmp_path])["error"] == "ccusage exit 3: boom"
+    script.write_text("import sys, json; print(json.dumps({'daily': []})); sys.exit(1)\n", encoding="utf-8")
+    assert "exit 1" in costs.ccusage("daily", dirs=[tmp_path])["error"]  # valid JSON but failed run: not trusted
+    script.write_text("print('[]')\n", encoding="utf-8")
+    assert "error" in costs.ccusage("daily", dirs=[tmp_path])  # not an object
     monkeypatch.setattr(costs, "_npx", lambda arg="": [])
     assert "npx" in costs.ccusage("daily", dirs=[tmp_path])["error"]
     assert "sin perfiles" in costs.ccusage("daily", dirs=[])["error"]
@@ -89,25 +94,42 @@ def test_worker_costs_by_task_label_and_window(tmp_path, monkeypatch):
     assert costs.worker_costs()["cost_usd"] == 2.75
 
 
-def test_task_report_attributes_sessions_by_task_folder_without_double_counting_workers(tmp_path, monkeypatch):
+def _tool_use(cmd: str, cwd: str = "C:/x/repo") -> str:
+    return json.dumps({"type": "assistant", "cwd": cwd, "sessionId": "x", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}) + "\n"
+
+
+def _tool_result(text: str) -> str:
+    return json.dumps({"type": "user", "cwd": "C:/x/repo", "message": {"role": "user", "content": [
+        {"type": "tool_result", "content": text}]}}) + "\n"
+
+
+def test_task_report_attributes_sessions_by_tool_calls_without_double_counting_workers(tmp_path, monkeypatch):
     _workers(tmp_path, monkeypatch)
-    _fake_ccusage(tmp_path, monkeypatch)
+    log = _fake_ccusage(tmp_path, monkeypatch)
     prof = _profile(tmp_path, ".claude")
     tdir = tmp_path / "repo" / ".agent" / "artifacts" / "TASK-004-2026-12-13-calidad"
     tdir.mkdir(parents=True)
     proj = prof / "projects" / "C--repo"
-    (proj / "s-task.jsonl").write_text('{"x": "editando .agent/artifacts/TASK-004-2026-12-13-calidad/spec.md"}\n', encoding="utf-8")
-    (proj / "s-worker.jsonl").write_text('{"x": "TASK-004-2026-12-13-calidad"}\n', encoding="utf-8")
-    (proj / "s-other.jsonl").write_text('{"x": "TASK-004-otra-tarea"}\n', encoding="utf-8")
+    (proj / "s-task.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004"), encoding="utf-8")
+    (proj / "s-worker.jsonl").write_text(_tool_use("agentic-dev task fail TASK-004"), encoding="utf-8")
+    # only listed the folder (tool result), another repo, another task id prefix: none counts
+    (proj / "s-listing.jsonl").write_text(_tool_use("ls .agent/artifacts") + _tool_result("TASK-004-2026-12-13-calidad repo"), encoding="utf-8")
+    (proj / "s-otherrepo.jsonl").write_text(_tool_use("agentic-dev task advance TASK-004", cwd="C:/x/elsewhere"), encoding="utf-8")
+    (proj / "s-0040.jsonl").write_text(_tool_use("agentic-dev task advance TASK-0040"), encoding="utf-8")
+    sub = proj / "s-other" / "subagents"  # a subagent of s-other worked the task: counts for the parent
+    sub.mkdir(parents=True)
+    (sub / "agent-1.jsonl").write_text(_tool_use("git diff # TASK-004 in repo"), encoding="utf-8")
     old = proj / "s-old.jsonl"
-    old.write_text('{"x": "TASK-004-2026-12-13-calidad"}\n', encoding="utf-8")
+    old.write_text(_tool_use("agentic-dev task advance TASK-004"), encoding="utf-8")
     t0 = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc).timestamp()
     os.utime(old, (t0, t0))
     rep = costs.task_report("TASK-004", tdir, "2026-12-13T08:00:00-06:00", dirs=[prof])
-    assert [s["session"] for s in rep["sessions"]] == ["s-task"]  # worker session counted once, under workers
-    assert rep["sessions_cost_usd"] == 3.0 and rep["workers"]["cost_usd"] == 0.75
+    assert sorted(s["session"] for s in rep["sessions"]) == ["s-other", "s-task"]  # worker session only under workers
+    assert rep["sessions_cost_usd"] == 12.0 and rep["workers"]["cost_usd"] == 0.75
+    assert json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["argv"][-1] == "20261213"
     md = costs.task_markdown(rep)
-    assert "$3.00" in md and "$0.75" in md and "cota superior" in md
+    assert "$12.00" in md and "$0.75" in md and "cota superior" in md and "2026-12-13" in md
 
 
 def test_summary_writes_cache_and_markdown(tmp_path, monkeypatch):
@@ -117,6 +139,7 @@ def test_summary_writes_cache_and_markdown(tmp_path, monkeypatch):
     s = costs.summary(days=3, dirs=[_profile(tmp_path, ".claude")])
     assert s["total_usd"] == 12.5 and s["daily"][0]["models"]["claude-haiku-5-5"] == 0.5
     assert [r["session"] for r in s["top_sessions"]] == ["s-other", "s-task", "s-worker"]
+    assert s["top_sessions"][1]["last"] == "2026-12-13T10:00:00Z"
     assert json.loads((tmp_path / "costs-cache.json").read_text(encoding="utf-8"))["total_usd"] == 12.5
     md = costs.summary_markdown(s)
     assert "| 2026-12-13 | $12.50 |" in md and "de eso, **workers" in md
@@ -153,7 +176,10 @@ def test_otel_never_overrides_manual_telemetry_or_bad_endpoints():
     with pytest.raises(ValueError, match="a mano"):
         claude_setup.merge_otel(manual, "http://collector:4318")
     assert claude_setup.merge_otel(manual, "off") == [] and manual["env"]["OTEL_METRICS_EXPORTER"] == "console"
-    for bad in ("collector:4318", "http://x/;rm", "file:///etc/passwd", "http://x y"):
+    endpoint_only = {"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://mine:4318"}}  # no enable flag, still manual
+    with pytest.raises(ValueError, match="a mano"):
+        claude_setup.merge_otel(endpoint_only, "http://collector:4318")
+    for bad in ("collector:4318", "http://x/;rm", "file:///etc/passwd", "http://x y", "http://x\n"):
         with pytest.raises(ValueError, match="inválido"):
             claude_setup.otel_env(bad)
 
@@ -172,6 +198,52 @@ def test_install_claude_otel_writes_user_settings(tmp_path, monkeypatch):
     assert any("OTel" in line for line in lines)
 
 
+def test_install_still_installs_hooks_when_otel_is_refused(tmp_path, monkeypatch):
+    prof = tmp_path / ".claude"
+    prof.mkdir()
+    (prof / "settings.json").write_text(json.dumps({"env": {"OTEL_METRICS_EXPORTER": "console"}}), encoding="utf-8")
+    monkeypatch.setattr(claude_setup, "profiles", lambda: [prof])
+    monkeypatch.setattr(claude_setup, "merge_settings", lambda s, p: (s.setdefault("hooks", {"Stop": []}), ["hook Stop"])[1])
+    monkeypatch.setattr(claude_setup, "BIN_FILES", [])
+    monkeypatch.setattr(claude_setup, "FILES", {})
+    lines = claude_setup.install(otel="http://collector:4318")
+    saved = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
+    assert "hooks" in saved and saved["env"] == {"OTEL_METRICS_EXPORTER": "console"}
+    assert any("OTel no aplicado" in line for line in lines)
+
+
+# ------------------------------------------------------------------ artifact build (CA4)
+def _cli_task(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "repo"
+    td = root / ".agent" / "artifacts" / "TASK-001-2026-12-13-x"
+    td.mkdir(parents=True)
+    (td / "state.json").write_text(json.dumps({"id": "TASK-001", "created": "2026-12-13T08:00:00-06:00",
+                                               "state": "ARTIFACT", "title": "x", "history": []}), encoding="utf-8")
+    return root, td
+
+
+def test_artifact_build_writes_costs_md(tmp_path, monkeypatch):
+    from agentic_dev import cli
+    root, td = _cli_task(tmp_path)
+    seen = {}
+    monkeypatch.setattr(costs, "task_report", lambda tid, d, created, timeout=300: seen.update(timeout=timeout) or {
+        "generated": "g", "task": tid, "since": "2026-12-13", "sessions": [], "sessions_cost_usd": 0.0,
+        "workers": {"runs": 1, "cost_usd": 0.5, "by_label": {"review": 0.5}}})
+    cli._task_costs(root, "TASK-001")
+    assert "$0.50" in (td / "costs.md").read_text(encoding="utf-8") and seen["timeout"] == 60
+
+
+def test_artifact_build_costs_never_block_and_can_be_disabled(tmp_path, monkeypatch, capsys):
+    from agentic_dev import cli
+    root, td = _cli_task(tmp_path)
+    monkeypatch.setattr(costs, "task_report", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("npx roto")))
+    cli._task_costs(root, "TASK-001")  # no exception
+    assert "npx roto" in capsys.readouterr().out and not (td / "costs.md").exists()
+    (root / ".agent" / "config.json").write_text(json.dumps({"costs": {"auto": False}}), encoding="utf-8")
+    monkeypatch.setattr(costs, "task_report", lambda *a, **k: pytest.fail("costs.auto=false must not run ccusage"))
+    cli._task_costs(root, "TASK-001")
+
+
 # ------------------------------------------------------------------ panel
 def test_panel_shows_total_worker_cost_and_cached_claude_cost(tmp_path, monkeypatch):
     log = tmp_path / "workers.jsonl"
@@ -179,7 +251,7 @@ def test_panel_shows_total_worker_cost_and_cached_claude_cost(tmp_path, monkeypa
     monkeypatch.setattr(panel, "STATE_DIR", tmp_path)
     monkeypatch.setattr(costs, "CACHE", tmp_path / "costs-cache.json")
     data = {"tasks": [], "workers": [], "workers_total": costs.worker_costs(workers_log=log), "audit": [],
-            "improvements": [], "generated": "x", "claude_costs": {"days": 7, "total_usd": 42.0}}
+            "improvements": [], "generated": "x", "claude_costs": {"days": 7, "total_usd": 42.0, "generated": "2026-12-13T10:00"}}
     html = panel.render_main(data)
     assert "$50.00" in html  # every run, not only the last 40 listed
-    assert "Claude Code 7d" in html and "$42.00" in html
+    assert "Claude Code 7d (al 2026-12-13)" in html and "$42.00" in html

@@ -141,7 +141,7 @@ def render_main(data: dict) -> str:
          "Costo workers": "$%.2f" % data["workers_total"]["cost_usd"]}
     cc = data.get("claude_costs")
     if cc:  # written by `agentic-dev costs` (ccusage); the panel never runs npx itself
-        k[f"Claude Code {cc.get('days')}d"] = "$%.2f" % (cc.get("total_usd") or 0)
+        k[f"Claude Code {cc.get('days')}d (al {str(cc.get('generated', ''))[:10]})"] = "$%.2f" % (cc.get("total_usd") or 0)
     kpis = "".join(f'<div class="kpi"><b>{_e(v)}</b><span>{_e(n)}</span></div>' for n, v in k.items())
     rows = "".join(
         f'<tr data-kind="{_e(x["kind"])}" data-state="{_e(x["state"])}"><td><span class="pill {_e(x["kind"])}">{_e(x["kind"])}</span></td>'

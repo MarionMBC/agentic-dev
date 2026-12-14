@@ -271,13 +271,18 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
     st["merge_commit"] = _git(root, "rev-parse", "--short", "HEAD")
     st["merge_rollback"] = rollback
     # the exact hash only exists after the commit: a git note carries the copy-paste revert command
-    _gitc(root, "notes", "add", "-f", "-m", ledger.replace("<este merge>", st["merge_commit"]), "HEAD")
+    ncode, nout = _gitc(root, "notes", "add", "-f", "-m", ledger.replace("<este merge>", st["merge_commit"]), "HEAD")
     msg = f"merge {st['merge_commit']} en {base} · rollback {rollback} · revertir: git revert -m 1 {st['merge_commit']}"
+    if ncode != 0:
+        msg += f" · git note FALLÓ (el ledger queda solo en el mensaje del merge): {nout[-200:]}"
     if push:
         code, out = _gitc(root, "push", "origin", base)
         msg += " · push ok" if code == 0 else f" · push FALLÓ: {out[-300:]}"
         _gitc(root, "push", "origin", name)
-        _gitc(root, "push", "origin", "refs/notes/commits")
+        if ncode == 0:
+            code, out = _gitc(root, "push", "origin", "refs/notes/commits")
+            if code != 0:  # remote notes diverged (another machine): never force, report
+                msg += f" · push de notes FALLÓ (`git fetch origin refs/notes/commits:refs/notes/origin && git notes merge refs/notes/origin`): {out[-200:]}"
     taskstate.save(root, st)
     if st.get("youtrack_issue"):
         m = youtrack.push(root, st, "comment", text=f"[{st['id']}] Mergeado por agentic-dev: {msg}. Rama {name}. "
@@ -820,8 +825,8 @@ def _task_costs(root: Path, tid: str) -> None:
         return
     try:
         st = taskstate.load(root, tid)
-        (td / "costs.md").write_text(costs.task_markdown(costs.task_report(st["id"], td, st.get("created"))),
-                                     encoding="utf-8")
+        rep = costs.task_report(st["id"], td, st.get("created"), timeout=60)  # never hold the artifact for long
+        (td / "costs.md").write_text(costs.task_markdown(rep), encoding="utf-8")
     except Exception as e:  # noqa: BLE001 — cost is informational
         print(f"costo de la tarea no calculado: {e}")
 

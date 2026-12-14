@@ -1,9 +1,13 @@
-"""V2.1 costs: what Claude Code and the framework's workers actually spent.
+"""Costs: what Claude Code and the framework's workers actually spent.
 
-- Claude Code sessions (interactive orchestrator): ccusage (pinned) over every local profile (~/.claude, ~/.claude-*),
-  by day and by session. A task is attributed the sessions whose transcript names the task's folder (unique: id + date
-  + slug). A session's cost is the whole session's: it can include other work — the report says so.
-- Workers (`agentic-dev claude`): ~/.agentic-dev/workers.jsonl, per task since V2.1 (`task` field).
+- Claude Code sessions (interactive orchestrator): `ccusage claude` (pinned, offline, Claude transcripts only — plain
+  `ccusage daily` also sums Hermes/Codex) over every local profile (~/.claude*, AGENTIC_DEV_CLAUDE_CONFIG_DIR), by day
+  and by session.
+- A task is attributed the sessions where a tool call (Edit, Write, Bash…) names the task id together with the repo:
+  merely listing `.agent/artifacts` does not count. Subagent transcripts count for their parent session. The amount is
+  what those sessions spent since the task was created: an upper bound when a session also worked on other things.
+- Workers (`agentic-dev claude`): ~/.agentic-dev/workers.jsonl, per task since V2.2 (`task` field).
+- Not covered: the orchestrator running inside Hermes (`agentic-dev run`) — Hermes keeps no Claude transcript.
 - OpenTelemetry is the real-time alternative (`agentic-dev install-claude --otel <endpoint>`); this module needs no
   collector.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,55 +29,98 @@ CACHE = STATE_DIR / "costs-cache.json"
 
 
 def claude_config_dirs() -> list[Path]:
-    """CLAUDE_CONFIG_DIR (comma-separated, as ccusage reads it) or every ~/.claude* profile that has transcripts."""
+    """CLAUDE_CONFIG_DIR (comma-separated, as ccusage reads it) or every ~/.claude* profile that has transcripts, plus
+    the workers' profile (AGENTIC_DEV_CLAUDE_CONFIG_DIR) wherever it lives."""
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     if env:
         return [Path(p.strip()) for p in env.split(",") if p.strip()]
-    home = Path.home()
-    return sorted(d for d in home.glob(".claude*") if d.is_dir() and (d / "projects").is_dir())
+    dirs = [d for d in Path.home().glob(".claude*") if d.is_dir() and (d / "projects").is_dir()]
+    extra = os.environ.get("AGENTIC_DEV_CLAUDE_CONFIG_DIR")
+    if extra and (Path(extra).expanduser() / "projects").is_dir():
+        dirs.append(Path(extra).expanduser())
+    out: list[Path] = []
+    for d in sorted(dirs):
+        if d.resolve() not in [o.resolve() for o in out]:
+            out.append(d)
+    return out
 
 
 def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = None, timeout: int = 300) -> dict:
-    """Run `ccusage <daily|session> --json --offline` (offline: bundled prices, no network). {"error"} on failure."""
+    """`ccusage claude <daily|session> --json --offline`: Claude Code transcripts only, bundled prices, no network.
+    {"error"} on any failure (never a partial result)."""
     dirs = dirs if dirs is not None else claude_config_dirs()
     if not dirs:
         return {"error": "sin perfiles de Claude Code con transcripts (~/.claude*/projects)"}
     npx = _npx("")
     if not npx:
         return {"error": "npx no encontrado"}
-    cmd = [*npx, "-y", f"ccusage@{CCUSAGE_PIN}", report, "--json", "--offline"]
+    cmd = [*npx, "-y", f"ccusage@{CCUSAGE_PIN}", "claude", report, "--json", "--offline"]
     if since:
         cmd += ["--since", since.replace("-", "")]
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": ",".join(str(d) for d in dirs)}
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": ",".join(str(d) for d in dirs),
+           "DO_NOT_TRACK": "1", "CCUSAGE_TELEMETRY_DISABLED": "1"}  # belt and braces next to --offline
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return {"error": f"ccusage timeout {timeout}s"}
+    except OSError as e:
+        return {"error": f"ccusage no se pudo lanzar: {e.strerror or e}"}
     try:
-        return json.loads(p.stdout.decode("utf-8", "replace"))
+        data = json.loads(p.stdout.decode("utf-8", "replace")) if p.returncode == 0 else None
     except ValueError:
-        tail = (p.stderr or p.stdout).decode("utf-8", "replace").strip().splitlines()
-        return {"error": f"ccusage exit {p.returncode}: {tail[-1][:200] if tail else 'sin salida'}"}
+        data = None
+    if isinstance(data, dict):
+        return data
+    tail = (p.stderr or p.stdout).decode("utf-8", "replace").strip().splitlines()
+    return {"error": f"ccusage exit {p.returncode}: {tail[-1][:200] if tail else 'sin salida'}"}
 
 
-def _transcripts(dirs: list[Path]) -> dict[str, Path]:
-    return {f.stem: f for d in dirs for f in (d / "projects").glob("*/*.jsonl")}
-
-
-def task_sessions(task_dir_name: str, since: _dt.datetime, dirs: list[Path]) -> list[str]:
-    """Session ids whose transcript (modified after `since`) mentions the task folder name."""
-    needle = task_dir_name.encode("utf-8")
+def _transcripts(dirs: list[Path]) -> list[tuple[str, Path]]:
+    """(session id, transcript) for every main and subagent transcript (<session>/subagents/*.jsonl → parent)."""
     out = []
-    for sid, f in _transcripts(dirs).items():
+    for d in dirs:
+        for f in (d / "projects").glob("*/*.jsonl"):
+            out.append((f.stem, f))
+        for f in (d / "projects").glob("*/*/subagents/*.jsonl"):
+            out.append((f.parent.parent.name, f))
+    return out
+
+
+def _mentions_task(f: Path, task_id: bytes, repo: bytes) -> bool:
+    """A tool call (assistant tool_use input) names the task id and the repo. Tool results (a `ls` listing) and
+    plain chat don't count."""
+    rx = re.compile(re.escape(task_id) + rb"(?!\d)")
+    with f.open("rb") as fh:
+        for line in fh:
+            if b'"tool_use"' in line and task_id in line and repo in line and rx.search(line):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                content = ((entry.get("message") or {}).get("content") or []) if isinstance(entry, dict) else []
+                for c in content if isinstance(content, list) else []:
+                    if isinstance(c, dict) and c.get("type") == "tool_use":
+                        blob = json.dumps(c.get("input"), ensure_ascii=False).encode("utf-8")
+                        if rx.search(blob) and (repo in blob or repo.decode("utf-8") in str(entry.get("cwd") or "")):
+                            return True
+    return False
+
+
+def task_sessions(task_id: str, repo_root: Path, since: _dt.datetime, dirs: list[Path]) -> list[str]:
+    """Session ids (transcripts modified after `since`) with a tool call on this task of this repo."""
+    tid, repo = task_id.encode("utf-8"), repo_root.name.encode("utf-8")
+    out: set[str] = set()
+    for sid, f in _transcripts(dirs):
+        if sid in out:
+            continue
         try:
             if _dt.datetime.fromtimestamp(f.stat().st_mtime, tz=_dt.timezone.utc) < since:
                 continue
-            with f.open("rb") as fh:
-                if any(needle in chunk for chunk in iter(lambda: fh.read(1 << 20) + fh.readline(), b"")):
-                    out.append(sid)
+            if _mentions_task(f, tid, repo):
+                out.add(sid)
         except OSError:
             continue
-    return out
+    return sorted(out)
 
 
 def _worker_rows(workers_log: Path | None = None) -> list[dict]:
@@ -100,24 +148,27 @@ def worker_costs(task_id: str | None = None, workers_log: Path | None = None, si
 
 def _session_rows(data: dict, only: set[str] | None = None) -> list[dict]:
     rows = []
-    for s in data.get("session") or data.get("sessions") or []:
-        sid = s.get("period") or s.get("sessionId")
+    for s in data.get("sessions") or []:
+        sid = s.get("sessionId")
         if only is not None and sid not in only:
             continue
         rows.append({"session": sid, "cost_usd": round(s.get("totalCost") or 0.0, 4),
-                     "models": s.get("modelsUsed") or [], "last": (s.get("metadata") or {}).get("lastActivity"),
-                     "tokens": s.get("totalTokens")})
+                     "models": s.get("modelsUsed") or [], "last": s.get("lastActivity"),
+                     "project": s.get("projectPath"), "tokens": s.get("totalTokens")})
     return sorted(rows, key=lambda r: -r["cost_usd"])
 
 
-def task_report(task_id: str, task_dir: Path, created: str | None, dirs: list[Path] | None = None) -> dict:
+def task_report(task_id: str, task_dir: Path, created: str | None, dirs: list[Path] | None = None,
+                timeout: int = 300) -> dict:
     dirs = dirs if dirs is not None else claude_config_dirs()
     since = _parse(created) or _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=30)
+    repo_root = task_dir.parents[2]  # <repo>/.agent/artifacts/<task>
     workers = {r.get("session_id") for r in _worker_rows()}  # counted under workers, never twice
-    sids = set(task_sessions(task_dir.name, since, dirs)) - workers
-    data = ccusage("session", since=(since - _dt.timedelta(days=1)).date().isoformat(), dirs=dirs) if sids else {}
+    sids = set(task_sessions(task_id, repo_root, since, dirs)) - workers
+    day = since.astimezone().date().isoformat()  # ccusage --since is a local calendar day
+    data = ccusage("session", since=day, dirs=dirs, timeout=timeout) if sids else {}
     sessions = _session_rows(data, sids) if sids else []
-    return {"generated": now_iso(), "task": task_id, "workers": worker_costs(task_id),
+    return {"generated": now_iso(), "task": task_id, "since": day, "workers": worker_costs(task_id),
             "sessions": sessions, "sessions_cost_usd": round(sum(s["cost_usd"] for s in sessions), 4),
             **({"error": data["error"]} if data.get("error") else {})}
 
@@ -127,7 +178,7 @@ def summary(days: int = 7, dirs: list[Path] | None = None) -> dict:
     daily = ccusage("daily", since=since, dirs=dirs)
     sessions = ccusage("session", since=since, dirs=dirs)
     res = {"generated": now_iso(), "days": days,
-           "daily": [{"day": d.get("period") or d.get("date"), "cost_usd": round(d.get("totalCost") or 0.0, 2),
+           "daily": [{"day": d.get("date"), "cost_usd": round(d.get("totalCost") or 0.0, 2),
                       "models": {m.get("modelName"): round(m.get("cost") or 0.0, 2) for m in d.get("modelBreakdowns") or []}}
                      for d in daily.get("daily") or []],
            "total_usd": round((daily.get("totals") or {}).get("totalCost") or 0.0, 2),
@@ -172,9 +223,9 @@ def task_markdown(t: dict) -> str:
     lines += [f"- **Workers** (`agentic-dev claude --task`): ${w['cost_usd']:.2f} en {w['runs']} corridas"
               + (" — " + ", ".join(f"{k} ${v:.2f}" for k, v in w["by_label"].items()) if w["by_label"] else ""),
               f"- **Sesiones interactivas de Claude Code que trabajaron la tarea** (sin los workers): "
-              f"${t['sessions_cost_usd']:.2f} en "
-              f"{len(t['sessions'])} sesiones. Es el costo total de cada sesión: si la sesión hizo otras tareas, "
-              "también está sumado (cota superior).", ""]
+              f"${t['sessions_cost_usd']:.2f} en {len(t['sessions'])} sesiones — lo que gastaron esas sesiones desde "
+              f"el {t['since']} (día de creación de la tarea). Si una sesión trabajó también en otras cosas, eso está "
+              "sumado: es una cota superior.", ""]
     if t["sessions"]:
         lines += ["| Sesión | Costo | Modelos |", "|---|---|---|"]
         lines += [f"| `{r['session'][:8]}` | ${r['cost_usd']:.2f} | {', '.join(r['models'])} |" for r in t["sessions"]]

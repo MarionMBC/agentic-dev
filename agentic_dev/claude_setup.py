@@ -165,7 +165,7 @@ OTEL_MARK = "AGENTIC_DEV_OTEL"  # set together with the keys below: `--otel off`
 
 def otel_env(endpoint: str) -> dict[str, str]:
     """Claude Code's native OpenTelemetry export (metrics claude_code.cost.usage / token.usage + api_request events)."""
-    if not re.match(r"^https?://[\w.-]+(:\d+)?(/[\w./-]*)?$", endpoint):
+    if not re.fullmatch(r"https?://[\w.-]+(:\d+)?(/[\w./-]*)?", endpoint):
         raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta])")
     return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",
             "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint.rstrip("/"),
@@ -184,7 +184,7 @@ def merge_otel(settings: dict, endpoint: str) -> list[str]:
             env.pop(k, None)
         return ["OTel desactivado"]
     want = otel_env(endpoint)
-    if "CLAUDE_CODE_ENABLE_TELEMETRY" in env and env.get(OTEL_MARK) != "1":
+    if env.get(OTEL_MARK) != "1" and any(k in env and env[k] != v for k, v in want.items()):
         raise ValueError("telemetría OTel ya configurada a mano en settings.env: no se pisa")
     if all(env.get(k) == v for k, v in want.items()):
         return []
@@ -209,10 +209,15 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
         try:
-            changes = merge_settings(settings, prof) + (merge_otel(settings, otel) if otel else [])
+            changes = merge_settings(settings, prof)
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue
+        if otel:
+            try:
+                changes += merge_otel(settings, otel)
+            except ValueError as e:  # hooks/commands still installed; only the OTel part is refused
+                lines.append(f"{prof}: OTel no aplicado: {e}")
         if changes:
             lines.append(f"{prof}: {'faltan' if check else 'agregados'} " + ", ".join(changes))
             if not check:

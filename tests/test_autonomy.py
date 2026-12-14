@@ -139,6 +139,7 @@ def test_panel_renders_and_escapes():
                                     "merge": "abc123", "created": "", "updated": "2026-09-24T10:00", "blocked": None, "report": None}]})
     assert "&lt;script&gt;" in html and "<script>x" not in html
     assert "claude-opus-5-5" in html and "$0.25" in html
+    assert html.count('class="wrap" tabindex="0" role="region"') == 4  # scrollable tables reachable by keyboard
 
 
 def test_fable_rejected():

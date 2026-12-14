@@ -120,7 +120,7 @@ CSS = """
 main{max-width:1200px;margin:0 auto;padding:24px 16px}h1{font-size:22px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute)}
 .sub{color:var(--mute);margin:0 0 20px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.kpi b{display:block;font-size:24px}.kpi span{color:var(--mute);font-size:12px}
-.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}table{width:100%;border-collapse:collapse}
+.wrap:focus-visible{outline:2px solid var(--accent,#3b5bdb);outline-offset:2px}.wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top;white-space:nowrap}td.t{white-space:normal;min-width:260px}
 th{font-size:12px;color:var(--mute);font-weight:600}tr:last-child td{border-bottom:0}
 .pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid var(--line)}
@@ -168,10 +168,10 @@ def render_main(data: dict) -> str:
 <button aria-pressed="true" data-f="all">Todas</button><button aria-pressed="false" data-f="feature">Features</button>
 <button aria-pressed="false" data-f="fix">Fixes</button><button aria-pressed="false" data-f="mejora">Mejoras</button>
 <button aria-pressed="false" data-f="DONE">Hechas</button><button aria-pressed="false" data-f="BLOCKED">Bloqueadas</button></div>
-<div class="wrap"><table id="tasks"><thead><tr><th>Tipo</th><th>Repo</th><th>Tarea</th><th>Título</th><th>Estado</th><th>Evidencia</th><th>YouTrack</th><th>Rama</th><th>Merge</th><th>Actualizada</th></tr></thead><tbody>{rows}</tbody></table></div>
-<h2>Workers Claude</h2><div class="wrap"><table><thead><tr><th>Cuándo</th><th>Repo</th><th>Rol</th><th>Modelo</th><th>OK</th><th>Tiempo</th><th>Turnos</th><th>Costo</th></tr></thead><tbody>{wrows}</tbody></table></div>
-<h2>Acciones de alto impacto ejecutadas</h2><div class="wrap"><table><thead><tr><th>Cuándo</th><th>Repo</th><th>Tipo</th><th>Comando</th></tr></thead><tbody>{arows}</tbody></table></div>
-<h2>Auto-mejoras del framework</h2><div class="wrap"><table><thead><tr><th>Commit</th><th>Fecha</th><th>Cambio</th></tr></thead><tbody>{irows}</tbody></table></div>"""
+<div class="wrap" tabindex="0" role="region" aria-label="Tareas"><table id="tasks"><thead><tr><th>Tipo</th><th>Repo</th><th>Tarea</th><th>Título</th><th>Estado</th><th>Evidencia</th><th>YouTrack</th><th>Rama</th><th>Merge</th><th>Actualizada</th></tr></thead><tbody>{rows}</tbody></table></div>
+<h2>Workers Claude</h2><div class="wrap" tabindex="0" role="region" aria-label="Workers Claude"><table><thead><tr><th>Cuándo</th><th>Repo</th><th>Rol</th><th>Modelo</th><th>OK</th><th>Tiempo</th><th>Turnos</th><th>Costo</th></tr></thead><tbody>{wrows}</tbody></table></div>
+<h2>Acciones de alto impacto ejecutadas</h2><div class="wrap" tabindex="0" role="region" aria-label="Acciones de alto impacto"><table><thead><tr><th>Cuándo</th><th>Repo</th><th>Tipo</th><th>Comando</th></tr></thead><tbody>{arows}</tbody></table></div>
+<h2>Auto-mejoras del framework</h2><div class="wrap" tabindex="0" role="region" aria-label="Auto-mejoras"><table><thead><tr><th>Commit</th><th>Fecha</th><th>Cambio</th></tr></thead><tbody>{irows}</tbody></table></div>"""
 
 
 # Served over http://127.0.0.1 the page polls /main and swaps the content in place (no reload, filter kept).

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .util import which
@@ -223,8 +224,8 @@ MCP_SERVERS = {
 }
 
 
-def _plugin_keys(d: dict) -> list[str]:
-    return [str(k) for k in (d or {}) if str(k).split("@", 1)[0] == PLUGIN_NAME]
+def _plugin_keys(d) -> list[str]:
+    return [str(k) for k in (d if isinstance(d, dict) else {}) if str(k).split("@", 1)[0] == PLUGIN_NAME]
 
 
 def plugin_state(settings: dict, profile: Path) -> str:
@@ -263,7 +264,7 @@ def unmerge_settings(settings: dict) -> list[str]:
         for g in groups:
             inner = g.get("hooks") if isinstance(g, dict) else None
             if isinstance(inner, list):
-                rest = [h for h in inner if needle not in str((h or {}).get("command", ""))]
+                rest = [h for h in inner if not (isinstance(h, dict) and needle in str(h.get("command", "")))]
                 if len(rest) != len(inner):
                     changes.append(f"hook clásico {event} quitado (lo trae el plugin)")
                 if not rest:
@@ -286,7 +287,10 @@ def _retire_classic_files(profile: Path, check: bool) -> list[str]:
         f = profile / dst_rel
         if f.is_file():
             if not check:
-                f.replace(f.with_name(f.name + ".pre-plugin.bak"))
+                bak = f.with_name(f.name + ".pre-plugin.bak")
+                if bak.exists():  # keep the first copy: it may hold the user's own edits
+                    bak = f.with_name(f"{f.name}.pre-plugin.{time.strftime('%Y%m%d%H%M%S')}.bak")
+                f.replace(bak)
             lines.append(f"{profile}: {'duplicado con el plugin' if check else 'apartado (.pre-plugin.bak)'} {dst_rel}")
     return lines
 
@@ -307,8 +311,8 @@ def install_mcp(names: list[str], check: bool = False) -> list[str]:
     if unknown or not names:
         return [f"MCP desconocido: {', '.join(unknown) or '(vacío)'} (opciones: {', '.join(MCP_SERVERS)})"]
     claude = which("claude")
-    if not claude:
-        return ["claude no está en el PATH: no se configuraron MCP"]
+    if not _safe_exe(claude):  # on Windows `which` also searches cwd: a planted claude.cmd must not run
+        return ["claude no está en el PATH (o solo en la carpeta actual): no se configuraron MCP"]
     lines = []
     for prof in profiles():
         env = _claude_env(prof)
@@ -323,7 +327,8 @@ def install_mcp(names: list[str], check: bool = False) -> list[str]:
                     continue
                 cmd = MCP_SERVERS[name]
                 if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
-                    cmd = ["cmd", "/c", *cmd]
+                    comspec = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+                    cmd = [str(comspec), "/c", *cmd]
                 r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
                                    text=True, encoding="utf-8", errors="replace", env=env, timeout=120, cwd=prof)
             except subprocess.TimeoutExpired:
@@ -351,6 +356,12 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
         if state == "broken":
             lines.append(f"{prof}: el plugin {PLUGIN_NAME} está habilitado pero no instalado; se usa la instalación clásica")
         via_plugin = state == "active"
+        if via_plugin and not _safe_exe(which("agentic-dev")):
+            # the plugin's hooks call bare `agentic-dev`: without it on PATH they fail with 127 (non-blocking) and
+            # the guard is off. Keep the classic hooks (absolute path) until the CLI is reachable.
+            lines.append(f"{prof}: plugin activo pero `agentic-dev` no está en el PATH: se mantiene la instalación "
+                         "clásica para que el guard siga activo")
+            via_plugin = False
         if not via_plugin:
             for src_rel, dst_rel in FILES.items():
                 if _sync(SRC / src_rel, prof / dst_rel, check):

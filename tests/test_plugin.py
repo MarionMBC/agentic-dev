@@ -14,6 +14,13 @@ from agentic_dev import __version__, cc_hooks, claude_setup, cli
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "claude"
+_REAL_SAFE_EXE = claude_setup._safe_exe
+
+
+@pytest.fixture(autouse=True)
+def _cli_found(monkeypatch):
+    """Fakes return bare names; the real `_safe_exe` (absolute, not in cwd) is tested on its own below."""
+    monkeypatch.setattr(claude_setup, "_safe_exe", lambda p: bool(p))
 
 
 # ------------------------------------------------------------------ manifest / marketplace
@@ -108,6 +115,7 @@ def _classic_profile(tmp_path: Path, monkeypatch, enabled: bool) -> Path:
     prof = _profile(tmp_path, {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}})
     monkeypatch.setattr(claude_setup, "profiles", lambda: [prof])
     monkeypatch.setattr(claude_setup, "BIN_FILES", [])
+    monkeypatch.setattr(claude_setup, "which", lambda name: f"/opt/bin/{name}")  # CLI on PATH (CI has none)
     claude_setup.install()  # classic install first, like the real profiles
     if enabled:
         s = json.loads((prof / "settings.json").read_text(encoding="utf-8"))
@@ -180,7 +188,7 @@ def test_install_mcp_adds_pinned_servers_per_profile_and_never_replaces(tmp_path
     assert [d for _, d in adds] == [None, str(other)]  # ~/.claude is the default profile: no CLAUDE_CONFIG_DIR
     cmd = adds[0][0]
     assert cmd[3:7] == ["--scope", "user", "playwright", "--"] and "@playwright/mcp@0.0.86" in cmd
-    assert (cmd[7:9] == ["cmd", "/c"]) == (os.name == "nt")
+    assert (cmd[8] == "/c" and cmd[7].lower().endswith("system32\\cmd.exe")) if os.name == "nt" else cmd[7] == "npx"
     assert len(lines) == 2 and all("agregado" in x for x in lines)
 
 
@@ -238,3 +246,39 @@ def test_failed_settings_write_keeps_the_classic_files(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         claude_setup.install()
     assert (prof / "hooks" / "agentic-autonomy.py").is_file()  # the classic hook still has its script
+
+
+def test_plugin_active_without_the_cli_on_path_keeps_the_guard(tmp_path, monkeypatch):
+    prof = _classic_profile(tmp_path, monkeypatch, enabled=True)
+    monkeypatch.setattr(claude_setup, "which", lambda name: None if name == "agentic-dev" else name)
+    lines = claude_setup.install()
+    assert any("no está en el PATH" in x for x in lines)
+    hooks = json.loads((prof / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    assert any("cc-hook pretool" in h["command"] for g in hooks["PreToolUse"] for h in g["hooks"])
+    assert (prof / "commands" / "agentic-dev.md").is_file()
+
+
+def test_retiring_twice_never_overwrites_the_first_backup(tmp_path, monkeypatch):
+    prof = _classic_profile(tmp_path, monkeypatch, enabled=True)
+    claude_setup.install()
+    first = (prof / "commands" / "agentic-dev.md.pre-plugin.bak").read_bytes()
+    (prof / "commands" / "agentic-dev.md").write_text("copia nueva", encoding="utf-8")
+    claude_setup.install()
+    assert (prof / "commands" / "agentic-dev.md.pre-plugin.bak").read_bytes() == first
+    assert len(list((prof / "commands").glob("agentic-dev.md.pre-plugin.*.bak"))) == 1
+
+
+def test_install_mcp_refuses_a_claude_found_only_in_cwd(tmp_path, monkeypatch):
+    monkeypatch.setattr(claude_setup, "_safe_exe", _REAL_SAFE_EXE)
+    monkeypatch.chdir(tmp_path)
+    planted = tmp_path / "claude.cmd"
+    planted.write_text("@echo pwned", encoding="utf-8")
+    monkeypatch.setattr(claude_setup, "which", lambda name: str(planted))
+    monkeypatch.setattr(claude_setup.subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
+    assert "carpeta actual" in claude_setup.install_mcp(["playwright"])[0]
+
+
+def test_malformed_settings_do_not_crash(tmp_path):
+    assert claude_setup.plugin_state({"enabledPlugins": ["agentic-dev@x"]}, tmp_path) == "off"
+    s = {"hooks": {"Stop": [{"hooks": ["raro", {"command": "agentic-dev cc-hook stop"}]}]}}
+    assert claude_setup.unmerge_settings(s) and s["hooks"]["Stop"][0]["hooks"] == ["raro"]

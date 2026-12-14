@@ -125,7 +125,9 @@ claude plugin eval ./claude --runs 1 --model haiku --max-cost-usd 2 --trust-plug
 perfil (`~/.claude*`), con versiones fijadas con al menos 7 días de antigüedad: `@playwright/mcp@0.0.86`,
 `@upstash/context7-mcp@4.9.6` y `firebase-tools@15.38.1 mcp`. Firebase usa la cuenta de `firebase login`. Nunca reemplaza un servidor que
 ya exista con ese nombre, y `--check` solo reporta los que faltan. Cada MCP suma herramientas al contexto de todas las
-sesiones: conviene agregar solo los que se usan.
+sesiones: conviene agregar solo los que se usan. Riesgos: `npx -y` fija solo el paquete principal, no sus
+dependencias. El MCP de Firebase le da al agente **toda** la cuenta de `firebase login`, con todos sus proyectos; el
+guard bloquea los borrados, pero no limita qué se lee. Por eso no viene por defecto: hay que pedirlo por nombre.
 
 Scanners, instalados en local (si faltan, el runner cae a la imagen Docker equivalente; si tampoco hay Docker, el scanner queda como `not_run`, que **nunca** cuenta como limpio):
 

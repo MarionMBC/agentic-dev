@@ -139,9 +139,13 @@ _SECRET_NAME = re.compile(r"^(\.env(?!\.(example|sample|template|dist)$)(\.[\w.-
 _SKIP_ANYWHERE = {*(d.lower() for d in DEP_DIRS), "__pycache__"}
 _WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(\..*)?$", re.I)
 # paths something on the host runs or trusts without being asked: never taken back from the sandbox
-_PROTECTED_DIRS = {".claude", ".vscode", ".idea", ".devcontainer", ".husky", ".githooks"}
-_PROTECTED_FILES = {".mcp.json", ".envrc", ".gitmodules", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml"}
-_AGENT_TRUSTED = re.compile(r"^(state|gates|security)\.json$|^verdict-.*\.json$|^workers\.jsonl$", re.I)
+_PROTECTED_DIRS = {".claude", ".vscode", ".idea", ".devcontainer", ".husky", ".githooks", ".cursor", ".zed"}
+# .gitignore/.gitattributes: a worker's rule could hide its own new files (a conftest.py) from `git diff`
+_PROTECTED_FILES = {".mcp.json", ".envrc", ".gitmodules", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml",
+                    ".gitignore", ".gitattributes", "mise.toml", ".mise.toml"}
+_AGENT_TRUSTED = re.compile(r"^(state|gates|security|formal-check)\.json$|^verdict-.*\.json$|^workers\.jsonl$|"
+                            r"^report\.md$", re.I)
+_AGENT_BACK_EXT = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp")
 
 
 def _bad_component(c: str) -> bool:
@@ -163,9 +167,10 @@ def _fold(rel: str) -> str:
     return rel.lower() if os.name == "nt" or sys.platform == "darwin" else rel
 
 
-def _protected(rel: str) -> bool:
-    """Paths the host runs or trusts. In .agent/ (ignored by git, so never in a diff) only a task's own evidence comes
-    back: config.json (gate commands, isolation), skills and context files steer the host and the orchestrator."""
+def _protected(rel: str, task: str | None = None) -> bool:
+    """Paths the host runs or trusts. In .agent/ (ignored by git, so never in a diff) only the running task's own notes
+    and screenshots come back: config.json (gate commands, isolation), skills, context files, other tasks, state,
+    verdicts, report.md and publish/ steer the host, the orchestrator or a published page."""
     parts = rel.split("/")
     low = [x.lower().rstrip(" .") for x in parts]
     if any(x in _PROTECTED_DIRS for x in low[:-1]) or low[-1] in _PROTECTED_FILES or low[0] in _PROTECTED_DIRS:
@@ -173,7 +178,8 @@ def _protected(rel: str) -> bool:
     if low[-1].endswith(".pth"):
         return True
     if low[0] == ".agent":
-        return not (len(low) >= 4 and low[1] == "artifacts") or _AGENT_TRUSTED.match(parts[-1]) is not None
+        own = len(low) >= 4 and low[1] == "artifacts" and task is not None and parts[2] == task and low[3] != "publish"
+        return not own or not low[-1].endswith(_AGENT_BACK_EXT) or _AGENT_TRUSTED.match(parts[-1]) is not None
     return False
 
 
@@ -185,7 +191,7 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
-def _host_files(cwd: Path) -> list[str]:
+def _host_files(cwd: Path, task: str | None = None) -> list[str]:
     """What goes in the copy: the host's own git view before the run (tracked + untracked, minus ignored). Run on the
     host's repo before the sandbox exists, fsmonitor and hooks off. Not a git repo: every file."""
     git = which("git")
@@ -195,13 +201,19 @@ def _host_files(cwd: Path) -> list[str]:
                            timeout=600)
         if r.returncode != 0:
             raise IsolationError(f"git ls-files falló: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
-        listed = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x]
-        if (cwd / ".agent").is_dir() and not is_link_like(cwd / ".agent"):  # ignored, but the task's spec lives there
-            listed.append(".agent")
+        listed = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0")
+                  if x and x.split("/")[0].lower() != ".agent"]  # .agent: only what is chosen below, ignored or not
+        agent = cwd / ".agent"
+        if agent.is_dir() and not is_link_like(agent):  # ignored by git: only the context and this task's own dir
+            listed += [f".agent/{x.name}" for x in agent.iterdir()
+                       if x.suffix.lower() == ".md" and x.is_file() and not is_link_like(x)]
+            own = agent / "artifacts" / (task or "")
+            if task and own.is_dir() and not is_link_like(own) and not is_link_like(own.parent):
+                listed.append(f".agent/artifacts/{task}")
     else:
         listed = ["."]  # not a git repo: walk everything below, minus dependency dirs
     out = []
-    for rel in dict.fromkeys(listed):
+    for rel in dict.fromkeys(x.rstrip("/") for x in listed):  # an untracked nested repo is listed as `dir/`
         full = cwd / rel
         if full.is_dir() and not is_link_like(full):  # a submodule (its own tracked + untracked files), .agent, or "."
             sub = _submodule_files(git, full) if rel not in (".", ".agent") and (full / ".git").exists() else None
@@ -225,16 +237,18 @@ def _submodule_files(git: str | None, sub: Path) -> list[str] | None:
     return [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x] if r.returncode == 0 else None
 
 
-def make_staging(cwd: Path, dst: Path) -> tuple[dict[str, str], list[str]]:
+def make_staging(cwd: Path, dst: Path, task: str | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy the host tree into `dst`: regular files only (a symlink could pull a host file in), no secrets, no .git.
     Returns ({rel: sha256}, mounted dependency dirs)."""
     manifest: dict[str, str] = {}
     size = 0
     dst.mkdir(parents=True)
-    for rel in _host_files(cwd):
+    for rel in _host_files(cwd, task):
         parts = rel.split("/")
         if any(_bad_component(x) for x in parts) or _SECRET_NAME.match(parts[-1]) or parts[0] in DEP_DIRS:
             continue
+        if parts[0] == ".agent" and ("publish" in parts or parts[-1] == "report.md"):
+            continue  # built from the task's files by the host, published as is
         src = cwd / rel
         if any(is_link_like(x) for x in [src, *src.parents] if cwd in x.parents) or not src.is_file():
             continue
@@ -277,21 +291,55 @@ def _quarantine(src: Path, qdir: Path, rel: str) -> Path:
     return out
 
 
-def _ignored(cwd: Path, rels: list[str]) -> set[str]:
+def _gitlinks(git: str, cwd: Path) -> list[str]:
+    r = subprocess.run([git, "-C", str(cwd), "-c", "core.fsmonitor=false", "ls-files", "-z", "-s"], capture_output=True,
+                       timeout=600)
+    entries = r.stdout.decode("utf-8", "surrogateescape").split("\0") if r.returncode == 0 else []
+    return sorted((e.split("\t", 1)[1] for e in entries if e.startswith("160000 ") and "\t" in e), key=len, reverse=True)
+
+
+def _check_ignore(git: str, repo: Path, rels: list[str]) -> tuple[set[str], set[str]]:
+    """(ignored, could not be checked). A batch that git rejects is retried path by path."""
+    def run(batch: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run([git, "-C", str(repo), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                               "check-ignore", "-z", "--stdin"],
+                              input="\0".join(batch).encode("utf-8", "surrogateescape"), capture_output=True, timeout=600)
+    r = run(rels)
+    if r.returncode in (0, 1):
+        return {x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x}, set()
+    ignored, failed = set(), set()
+    for rel in rels:
+        one = run([rel])
+        if one.returncode == 0:
+            ignored.add(rel)
+        elif one.returncode != 1:
+            failed.add(rel)
+    return ignored, failed
+
+
+def _ignored(cwd: Path, rels: list[str]) -> tuple[set[str], set[str]]:
     """Which new paths the host's git ignores, judged by the host's .gitignore files as they were before anything is
-    applied (fsmonitor and hooks off). Ignored files never show in `git diff`, the review the host relies on."""
+    applied (fsmonitor and hooks off; the worker's own .gitignore changes are never applied). Paths inside a submodule
+    are asked to that submodule. Returns (ignored, could not be checked)."""
     git = which("git")
     if not rels or not git or not (cwd / ".git").exists():
-        return set()
-    r = subprocess.run([git, "-C", str(cwd), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
-                        "check-ignore", "-z", "--stdin"], input="\0".join(rels).encode("utf-8", "surrogateescape"),
-                       capture_output=True, timeout=600)
-    if r.returncode not in (0, 1):
-        raise OSError(f"git check-ignore falló: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
-    return {x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x}
+        return set(), set()
+    links = _gitlinks(git, cwd)
+    groups: dict[str, list[str]] = {}
+    for rel in rels:
+        sub = next((g for g in links if rel.startswith(g + "/")), "")
+        groups.setdefault(sub, []).append(rel[len(sub) + 1:] if sub else rel)
+    ignored, failed = set(), set()
+    for sub, batch in groups.items():
+        ign, bad = _check_ignore(git, cwd / sub if sub else cwd, batch)
+        prefix = f"{sub}/" if sub else ""
+        ignored |= {prefix + x for x in ign}
+        failed |= {prefix + x for x in bad}
+    return ignored, failed
 
 
-def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[str], qdir: Path) -> list[str]:
+def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[str], qdir: Path,
+               task: str | None = None) -> list[str]:
     """Take the worker's file changes back to the host. Never applied (kept in `qdir`, reported): symlinks and reparse
     points, .git-like or non-canonical names (which alias other paths on Windows), protected paths, secrets, new files
     the host's git ignores (or dependency/bytecode dirs), case-only renames, and files the host changed during the
@@ -347,7 +395,7 @@ def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[st
                 continue
             if _bad_component(f) or _odd_name(f) or _SECRET_NAME.match(f):
                 hold(full, rel, "nombre reservado, de secreto o que Windows no conserva")
-            elif _protected(rel):
+            elif _protected(rel, task):
                 hold(full, rel, "ruta protegida (el host la ejecuta o confía en ella)")
             elif rel not in manifest and _fold(rel) in by_fold:
                 hold(full, rel, f"cambio solo de mayúsculas de {by_fold[_fold(rel)]} (no se renombra en el host)")
@@ -356,17 +404,20 @@ def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[st
             else:
                 changed.append((rel, full))
     new = [rel for rel, _ in changed if rel not in manifest and not rel.startswith(".agent/")]
-    ignored = _ignored(cwd, new)
+    ignored, unchecked = _ignored(cwd, new)
     for rel, full in changed:
-        if rel in ignored:
+        if rel in ignored:  # kept in the quarantine: a legitimate new file under a broad ignore rule is not lost
+            _quarantine(full, qdir, rel)
             dropped.append(rel)
+        elif rel in unchecked:
+            hold(full, rel, "git no pudo decir si está ignorado")
         else:
             _apply_one(cwd, rel, full, manifest.get(rel), alerts, hold)
     seen_fold = {_fold(x) for x in seen}
     for rel in sorted(set(manifest) - seen):
         if any(rel.startswith(h + "/") for h in held_dirs):
             alerts.append(f"{rel}: su carpeta no se revisó (retenida o descartada); no se borró en el host")
-        elif _protected(rel):
+        elif _protected(rel, task):
             alerts.append(f"{rel}: el worker lo borró; es una ruta protegida, no se borró en el host")
         elif _fold(rel) in seen_fold:
             alerts.append(f"{rel}: el worker solo le cambió mayúsculas; no se renombró ni se borró en el host")
@@ -378,7 +429,7 @@ def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[st
                           "inyección de instrucciones)")
     if dropped:
         alerts.append(f"{len(dropped)} archivos ignorados por git o de dependencias/bytecode creados en el sandbox no se "
-                      f"trajeron (p. ej. {', '.join(dropped[:3])})")
+                      f"trajeron (p. ej. {', '.join(dropped[:3])}); los ignorados quedaron en {qdir}")
     return alerts
 
 
@@ -484,7 +535,8 @@ def ensure_image(timeout: int = 1800) -> None:
         raise IsolationError(f"docker build falló: {(r.stderr or r.stdout).strip()[-400:]}")
 
 
-def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, environ: dict | None = None) -> Plan:
+def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, environ: dict | None = None,
+                task: str | None = None) -> Plan:
     environ = os.environ if environ is None else environ
     docker = which("docker")
     if not docker:
@@ -504,11 +556,11 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     except OSError:
         gcfg = ""
     if re.search(r"extraheader|://[^/\s@:]+:[^/\s@]+@", gcfg, re.I):
-        print("aviso: .git/config tiene credenciales (extraheader o usuario:clave en una URL) y el contenedor, que tiene "
-              "red, lo ve en solo lectura", file=sys.stderr)
+        raise IsolationError(".git/config tiene credenciales (extraheader o usuario:clave en una URL) y el contenedor, "
+                             "que tiene red, vería ese archivo: quítalas (usa un credential helper) y reintenta")
     work = STATE_DIR / "isolation" / f"{run_id}-work"  # .deadline next to the tree, never inside /work
     try:
-        manifest, deps = make_staging(cwd, work / "tree")
+        manifest, deps = make_staging(cwd, work / "tree", task)
     except (OSError, IsolationError, subprocess.SubprocessError) as e:
         _remove(work)
         raise IsolationError(f"no se pudo copiar el repo al sandbox: {e}") from None
@@ -560,7 +612,8 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         for _ in range(3):
             try:
                 subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=120)
-                if subprocess.run([docker, "inspect", name], capture_output=True, timeout=60).returncode != 0:
+                r = subprocess.run([docker, "inspect", name], capture_output=True, timeout=60)
+                if r.returncode != 0 and b"no such" in (r.stderr or b"").lower():  # not "daemon unreachable"
                     return True
             except (OSError, subprocess.SubprocessError):
                 pass
@@ -576,7 +629,7 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         try:
             if not gone:  # a live container could still swap files while the host reads them
                 raise IsolationError(f"no se pudo confirmar que el contenedor {name} terminó")
-            alerts = apply_back(cwd, work / "tree", manifest, deps, qdir)
+            alerts = apply_back(cwd, work / "tree", manifest, deps, qdir, task)
         except Exception as e:  # never lose the worker's work: move the copy where no prune deletes it
             kept = qdir / "sandbox-tree"
             try:
@@ -644,10 +697,10 @@ def wsl_plan(claude_args: list[str], cwd: Path, timeout: int, distro: str | None
 
 
 def plan(mode: str, claude_args: list[str], cwd: Path, profile: Path, timeout: int,
-         distro: str | None = None) -> Plan:
+         distro: str | None = None, task: str | None = None) -> Plan:
     if mode == "docker":
         ensure_image()
-        return docker_plan(claude_args, cwd, profile, timeout)
+        return docker_plan(claude_args, cwd, profile, timeout, task=task)
     if mode == "wsl":
         return wsl_plan(claude_args, cwd, timeout, distro)
     raise IsolationError(f"aislamiento {mode!r} no requiere plan")

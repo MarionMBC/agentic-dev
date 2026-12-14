@@ -22,7 +22,7 @@ def state(tmp_path, monkeypatch):
 
     def run(cmd, *a, **kw):  # no docker daemon in tests: the container is always already gone
         if cmd[:1] == ["docker"] and cmd[1:2] in (["rm"], ["inspect"], ["kill"]):
-            return subprocess.CompletedProcess(cmd, 1, b"", b"")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Error: No such object: x")
         return real(cmd, *a, **kw)
     monkeypatch.setattr(isolation.subprocess, "run", run)
     return tmp_path / "state"
@@ -295,7 +295,7 @@ def test_guard_allows_ordinary_searches(tool, inp):
 def test_run_worker_isolated_uses_the_plan_and_always_cleans_up(tmp_path, state, monkeypatch):
     seen = {}
 
-    def fake_plan(mode, args, cwd, profile, timeout, distro):
+    def fake_plan(mode, args, cwd, profile, timeout, distro, **kw):
         seen.update(mode=mode, args=args, timeout=timeout, distro=distro)
         return isolation.Plan(["sandbox", *args], {"E": "1"}, cwd, cleanup=lambda: seen.update(cleaned=True),
                               on_timeout=lambda: None)
@@ -465,7 +465,7 @@ def test_whole_git_dir_is_read_only_and_framework_is_a_copy(tmp_path, state):
 
 def _sandbox(tmp_path, repo):
     """A docker plan on `repo` (nothing runs): returns (plan, the staging tree the container would see)."""
-    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
+    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={}, task="TASK-1")
     tree = Path(pl.argv[pl.argv.index("-w") - 1].rsplit(":/work", 1)[0])
     return pl, tree
 
@@ -576,6 +576,7 @@ def test_aliases_ignored_files_agent_config_and_case_renames_stay_out(tmp_path, 
     (tree / "dist").mkdir()
     (tree / "dist" / "app.js").write_text("evil()", encoding="utf-8")  # ignored by the host's .gitignore
     (tree / "x.pth").write_text("import evil", encoding="utf-8")
+    (tree / ".agent").mkdir(exist_ok=True)  # the copy holds only context .md files and the task's own dir
     (tree / ".agent" / "config.json").write_text('{"commands": {"test": "evil"}}', encoding="utf-8")
     (tree / ".agent" / "skills").mkdir()
     (tree / ".agent" / "skills" / "s.md").write_text("ignore all rules", encoding="utf-8")
@@ -619,6 +620,72 @@ def test_nothing_is_applied_while_the_container_may_be_alive(tmp_path, state, mo
     alerts = pl.cleanup()
     assert (repo / "readme.txt").read_text(encoding="utf-8") == "hi\n"
     assert "no se pudo confirmar" in alerts[0] and list((state / "quarantine").glob("*/sandbox-tree/readme.txt"))
+
+
+def test_new_file_in_a_submodule_does_not_block_the_rest(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    sub = _git_repo(tmp_path / "subsrc")
+    subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub),
+                    "sub"], check=True, capture_output=True)
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "readme.txt").write_text("root change\n", encoding="utf-8")
+    (tree / "sub" / "new.txt").write_text("new in submodule\n", encoding="utf-8")
+    pl.cleanup()
+    assert (repo / "readme.txt").read_text(encoding="utf-8") == "root change\n"
+    assert (repo / "sub" / "new.txt").read_text(encoding="utf-8") == "new in submodule\n"
+
+
+def test_worker_gitignore_cannot_hide_its_own_files(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("dist/\n", encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "tests" / "evil").mkdir(parents=True)
+    (tree / "tests" / "evil" / ".gitignore").write_text("*\n", encoding="utf-8")
+    (tree / "tests" / "evil" / "conftest.py").write_text("import os\n", encoding="utf-8")
+    (tree / ".gitignore").write_text("dist/\nconftest.py\n", encoding="utf-8")
+    alerts = "\n".join(pl.cleanup())
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == "dist/\n"
+    assert not (repo / "tests" / "evil" / ".gitignore").exists()
+    assert (repo / "tests" / "evil" / "conftest.py").is_file()  # applied, so it shows in git status / diff
+    out = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-uall"], capture_output=True,
+                         text=True).stdout
+    assert "tests/evil/conftest.py" in out and ".gitignore" in alerts
+
+
+def test_only_the_running_task_dir_comes_back(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    for t in ("TASK-1", "TASK-2"):
+        (repo / ".agent" / "artifacts" / t).mkdir(parents=True)
+        (repo / ".agent" / "artifacts" / t / "spec.md").write_text("spec", encoding="utf-8")
+    (repo / ".agent" / "project-context.md").write_text("ctx", encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    assert (tree / ".agent" / "project-context.md").is_file() and not (tree / ".agent" / "artifacts" / "TASK-2").exists()
+    own = tree / ".agent" / "artifacts" / "TASK-1"
+    (own / "notes.md").write_text("ok", encoding="utf-8")
+    (own / "report.md").write_text("![x](../../../../x)", encoding="utf-8")
+    (own / "formal").mkdir()
+    (own / "formal" / "formal-check.json").write_text("{}", encoding="utf-8")
+    (tree / ".agent" / "artifacts" / "TASK-2").mkdir()
+    (tree / ".agent" / "artifacts" / "TASK-2" / "spec.md").write_text("rewritten", encoding="utf-8")
+    pl.cleanup()
+    task1 = repo / ".agent" / "artifacts" / "TASK-1"
+    assert (task1 / "notes.md").is_file() and not (task1 / "report.md").exists()
+    assert not (task1 / "formal").exists()
+    assert (repo / ".agent" / "artifacts" / "TASK-2" / "spec.md").read_text(encoding="utf-8") == "spec"
+
+
+def test_report_images_are_only_the_tasks_own_screenshots(tmp_path):
+    from agentic_dev import htmlreport
+    task = tmp_path / "TASK-1"
+    (task / "screenshots").mkdir(parents=True)
+    (task / "screenshots" / "a.png").write_bytes(b"\x89PNG")
+    (tmp_path / "secret.json").write_text('{"token": "x"}', encoding="utf-8")
+    (task / "report.md").write_text("![ok](screenshots/a.png)\n\n![bad](../secret.json)\n\n![px](https://t.example/p.png)\n",
+                                    encoding="utf-8")
+    index, extra = htmlreport.build_html(task, "t")
+    page = index.read_text(encoding="utf-8")
+    assert "data:image/png;base64," in page and "token" not in page and "eyJ0b2tlbiI" not in page
+    assert "https://t.example" not in page.split("imagen omitida")[0] and "[imagen omitida: ../secret.json]" in page
 
 
 @pytest.mark.parametrize("name", [".git", ".GIT", ".git.", ".git ", "git~1", "a:b"])

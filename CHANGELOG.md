@@ -12,7 +12,8 @@
   - nombres equivalentes a `.git`;
   - rutas que el host ejecuta (`.claude/`, `.mcp.json`, `.vscode/`, `.gitmodules`, hooks…);
   - nombres que Windows no conserva (punto o espacio final, 8.3, dispositivos);
-  - todo `.agent/` salvo `.agent/artifacts/<tarea>/`;
+  - `.gitignore`/`.gitattributes` a cualquier profundidad, `mise.toml`, `.cursor/`, `.zed/`;
+  - todo `.agent/` salvo notas e imágenes de la tarea en curso (la copia tampoco lleva las otras tareas);
   - archivos nuevos ignorados por git, `__pycache__`/`*.pyc`/`*.pth` y dependencias;
   - renombres solo de mayúsculas, y escrituras a través de symlinks o junctions del host;
   - el estado de las tareas;
@@ -33,6 +34,9 @@
   lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete. Los reportes
   del worker no se escriben a través de symlinks (`util.safe_write`).
 - Reporte HTML: los links escapan comillas, así que un texto del worker no puede inyectar atributos (`onmouseover`).
+- Reporte HTML: solo embebe imágenes de `screenshots/` de la propia tarea; otra ruta (`../../.claude/.credentials.json`)
+  o una URL externa se muestran como texto.
+- Una corrida aislada se rechaza si `.git/config` tiene credenciales.
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.

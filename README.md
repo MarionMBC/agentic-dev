@@ -264,7 +264,7 @@ digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
-| una **copia** del repo en `/work` (sin archivos ignorados, sin `.env` ni otros secretos, sin symlinks); el `.git` del host y `node_modules`/`.venv`… en solo lectura | tu repo real, tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| una **copia** del repo en `/work` (sin archivos ignorados, sin `.env` ni otros secretos, sin symlinks; de `.agent/` solo los `.md` de contexto y la carpeta de la tarea en curso); el `.git` del host y `node_modules`/`.venv`… en solo lectura | tu repo real, tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
 | solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
 | el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
 
@@ -289,22 +289,27 @@ error.
   - cualquier ruta con un nombre que git o Windows puedan tomar por `.git` (`.GIT`, `.git.`, `git~1`): así no entran
     repos anidados, gitfiles repuntados ni submódulos alterados;
   - rutas que el host ejecuta o en las que confía sin pedirlo: `.claude/`, `.mcp.json`, `.vscode/`, `.idea/`,
-    `.devcontainer/`, `.husky/`, `.githooks/`, `.envrc`, `.gitmodules`, `.pre-commit-config.yaml`, `lefthook.yml`,
-    y el estado, los gates, la seguridad y los veredictos de las tareas en `.agent/`;
+    `.devcontainer/`, `.husky/`, `.githooks/`, `.cursor/`, `.zed/`, `.envrc`, `.gitmodules`, `mise.toml`,
+    `.pre-commit-config.yaml`, `lefthook.yml`, y `.gitignore`/`.gitattributes` a cualquier profundidad (una regla
+    del worker podría esconder sus propios archivos nuevos del diff);
   - nombres de secretos (`.env`, `*.pem`, `id_rsa`, `.npmrc`, `service-account*.json`…) y `*.pth`;
   - nombres que Windows no conserva tal cual (punto o espacio final, `~1`, `CON`/`NUL`…): `.claude.` abre `.claude`;
-  - en `.agent/` (ignorado por git, así que nunca aparece en un diff), todo salvo la evidencia de las tareas en
-    `.agent/artifacts/<tarea>/`: `config.json` define los comandos de los gates, y las skills y el contexto guían al
-    orquestador;
-  - archivos nuevos que tu `.gitignore` ignora, y `__pycache__`/`*.pyc`/dependencias a cualquier profundidad (no se
-    verían en `git diff`; un `.pyc` fabricado correría en tus gates): se descartan con una alerta resumida;
+  - en `.agent/` (ignorado por git, así que nunca aparece en un diff), todo salvo notas e imágenes (`.md`, `.txt`,
+    `.png`, `.jpg`, `.webp`) de la tarea en curso: `config.json` define los comandos de los gates; las skills, el
+    contexto (`decisions.md`, `known-issues.md`…) y las otras tareas guían al orquestador; el estado, los veredictos,
+    `formal-check.json`, `report.md` y `publish/` los genera el host;
+  - archivos nuevos que tu `.gitignore` ignora (no se verían en `git diff`): quedan en la cuarentena con una alerta
+    resumida; `__pycache__`/`*.pyc`/dependencias a cualquier profundidad se descartan (un `.pyc` fabricado correría
+    en tus gates);
   - renombres que solo cambian mayúsculas en un disco que no las distingue (no se borra nada);
   - escrituras que en el host pasarían por un symlink o una junction;
   - archivos que tú cambiaste en el host durante la corrida: gana tu versión.
 
   Cambios a `CLAUDE.md`/`AGENTS.md` se aplican con una alerta (la próxima sesión los lee: revisa el diff). Antes de
   traer nada se confirma que el contenedor ya no existe; si no se puede, no se aplica nada y la copia queda en la
-  cuarentena. Si `.git/config` tiene credenciales, se avisa: el contenedor lo ve en solo lectura y tiene red.
+  cuarentena. Si `.git/config` tiene credenciales (`extraheader`, `usuario:clave@` en una URL), la corrida se rechaza:
+el contenedor lo vería y tiene red. El reporte HTML de la tarea solo embebe imágenes de su propia carpeta
+`screenshots/`; cualquier otra ruta o URL se muestra como texto.
 
   Si un worker tenía que tocar una de esas rutas a propósito, el cambio está en la cuarentena para copiarlo a mano.
 - **Git**: el `.git` del host entra en solo lectura, para `git log` y `git diff`. El worker no commitea: commitea el

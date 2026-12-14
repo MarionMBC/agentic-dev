@@ -286,7 +286,8 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         from . import isolation as iso
         args = claude_args(mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
         try:
-            pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro)
+            pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro,
+                          task=task_dir.name if task_dir else None)
         except iso.IsolationError as e:
             raise WorkerError(str(e)) from e
         try:  # host deadline a bit past the in-sandbox `timeout`; _run stops the sandbox on timeout/Ctrl+C/crash

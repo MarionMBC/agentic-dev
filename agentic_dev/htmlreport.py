@@ -13,6 +13,8 @@ import re
 import shutil
 from pathlib import Path
 
+from .util import is_link_like
+
 INLINE_BUDGET = 12 * 1024 * 1024  # artifact pages cap at 16 MiB
 
 CSS = """
@@ -45,7 +47,10 @@ def _inline_plain(text: str, img_src) -> str:
 
     def img(m):
         alt, src = m.group(1), html.unescape(m.group(2))
-        return f'<figure><img alt="{html.escape(alt)}" src="{html.escape(img_src(src))}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+        resolved = img_src(src)
+        if resolved is None:  # not one of the task's own screenshots: shown as text, never fetched or embedded
+            return f'<span class="cap">[imagen omitida: {html.escape(src)}]</span>'
+        return f'<figure><img alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
 
     t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
     t = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
@@ -55,7 +60,7 @@ def _inline_plain(text: str, img_src) -> str:
     return t
 
 
-def md_to_html(md: str, img_src=lambda s: html.escape(s)) -> str:
+def md_to_html(md: str, img_src=lambda s: None) -> str:
     lines, out, i = md.splitlines(), [], 0
     para: list[str] = []
 
@@ -114,17 +119,27 @@ def build_html(task_dir: Path, title: str) -> tuple[Path, list[Path]]:
     inline = sum(p.stat().st_size for p in shots) * 4 // 3 < INLINE_BUDGET
     extra: list[Path] = []
 
-    def img_src(src: str) -> str:
-        p = task_dir / src
-        if not p.is_file():
-            return html.escape(src)
+    shots_dir = (task_dir / "screenshots").resolve()
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+    def img_src(src: str) -> str | None:
+        """Only the task's own screenshots: report.md may quote text a worker wrote, and a path like
+        ../../.claude/.credentials.json must never be embedded or copied into the published page."""
+        if re.match(r"^[a-z][\w+.-]*:", src, re.I) and not re.match(r"^[A-Za-z]:[\\/]", src):
+            return None  # external URL (tracking pixel) or other scheme
+        try:
+            p = (task_dir / src).resolve()
+        except (OSError, ValueError):
+            return None
+        if p.parent != shots_dir or p.suffix.lower() not in mime or not p.is_file() or is_link_like(task_dir / src):
+            return None
         if inline:
-            return "data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()
+            return f"data:{mime[p.suffix.lower()]};base64," + base64.b64encode(p.read_bytes()).decode()
         dest = pub / "screenshots" / p.name
         dest.parent.mkdir(exist_ok=True)
         shutil.copy2(p, dest)
         extra.append(dest)
-        return html.escape("screenshots/" + p.name)
+        return "screenshots/" + p.name
 
     body = md_to_html(report, img_src)
     doc = ("<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\">"

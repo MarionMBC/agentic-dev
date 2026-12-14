@@ -657,10 +657,15 @@ def cmd_visual(a) -> int:
     root = find_root()
     vcfg = gates.load_config(root).get("visual", {})
     td = _task_dir(root, a.task)
+    paths = a.paths.split(",") if a.paths else vcfg.get("paths", ["/"])
+    mangled = [x for x in paths if re.match(r"[A-Za-z]:[\\/]", x)]
+    if mangled:  # Git Bash/MSYS rewrote "/x" into "C:/Program Files/Git/x": refuse before it records a bogus failure
+        print(f"--paths parece convertida por Git Bash ({mangled[0]!r}): usa rutas web (/, /login) y corre con "
+              "MSYS_NO_PATHCONV=1 en Git Bash. No se capturó nada.")
+        return 2
     out = (td / "screenshots") if td else root / ".agent" / "reports" / "screenshots"
     out.mkdir(parents=True, exist_ok=True)
-    r = visual.capture(root, out, a.url or vcfg.get("base_url"), a.label,
-                       a.paths.split(",") if a.paths else vcfg.get("paths", ["/"]),
+    r = visual.capture(root, out, a.url or vcfg.get("base_url"), a.label, paths,
                        a.viewports.split(",") if a.viewports else vcfg.get("viewports", ["desktop", "mobile"]),
                        dev_command=vcfg.get("dev_command"), start=a.start, full=a.full, selector=a.selector,
                        a11y=a.a11y or vcfg.get("a11y", "report"),

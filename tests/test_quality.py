@@ -458,3 +458,12 @@ def test_mutation_gate_clears_planted_reports_before_running(repo):
 
 def test_base_that_looks_like_an_option_is_rejected(repo):
     assert quality.resolve_base(repo, "--output=x")[1].startswith("base inválida")
+
+
+def test_visual_refuses_msys_mangled_paths_without_recording_a_failure(tmp_path, monkeypatch, capsys):
+    from agentic_dev import cli
+    monkeypatch.setattr(cli, "find_root", lambda: tmp_path)
+    monkeypatch.setattr(cli.visual, "capture", lambda *a, **k: pytest.fail("must not capture"))
+    monkeypatch.setattr(cli, "_auto_fail", lambda *a, **k: pytest.fail("must not record a failure"))
+    assert cli.main(["visual", "--paths", "C:/Program Files/Git/", "--url", "http://x"]) == 2
+    assert "MSYS_NO_PATHCONV" in capsys.readouterr().out

@@ -1,9 +1,12 @@
 """Isolated headless workers: `agentic-dev claude --isolation docker|wsl`.
 
-docker: the worker runs in a container built from docker/worker.Dockerfile. It sees the repo (/work, read-write), a
-throwaway Claude config dir holding only a copy of the profile's credentials, and the framework (read-only, for the
-guard hook). Not mounted: the host home, other repos, SSH keys, cloud credentials. No env vars from the host except
-CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY when set (passed by name, never in argv).
+docker: the worker runs in a container built from docker/worker.Dockerfile, on a COPY of the repo (staging): the host
+never lends its working tree. /work is the staging copy (tracked and untracked files, no ignored files, no secrets,
+no symlinks, no .git); the host .git and known dependency dirs are mounted read-only. After the run the host compares
+the copy with its manifest in Python (no git run on what the worker left) and applies regular files only, outside
+protected paths (see apply_back). Also mounted: a throwaway Claude config dir holding only an access token, and a
+copy of the framework (read-only, for the guard hook). Not mounted: the host home, other repos, SSH keys, cloud
+credentials. No env vars from the host except CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY when set (by name).
 wsl: the worker runs inside a WSL2 distro with that distro's own Claude login and tools; Windows drives stay
 reachable under /mnt (WSL's default), so it isolates the toolchain and the process tree, not the files.
 Both wrap claude in coreutils `timeout`, so a hung worker dies inside the sandbox even if the host side is killed.
@@ -16,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -62,7 +66,7 @@ class Plan:
     argv: list[str]
     env: dict
     cwd: Path
-    cleanup: Callable[[], None] = field(default=lambda: None)
+    cleanup: Callable[[], list[str]] = field(default=lambda: [])  # returns sandbox alerts
     on_timeout: Callable[[], None] = field(default=lambda: None)
 
 
@@ -124,70 +128,198 @@ def _access_only_copy(cred: Path, dst: Path, timeout: int) -> None:
     dst.write_text(json.dumps({"claudeAiOauth": {**keep, "accessToken": token}}), encoding="utf-8")
 
 
-def _git_mounts(cwd: Path) -> list[str]:
-    """The whole .git read-only. A writable .git shared with the host cannot be made safe piecemeal: commondir, a
-    gitlink to a nested repo, alternates, info/exclude… each makes the host's next git command run or hide what the
-    sandbox planted. The worker edits the working tree; the host reviews and commits."""
-    git = cwd / ".git"
-    if git.is_file():
-        print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",
-              file=sys.stderr)
-        return []
-    return ["-v", f"{git}:/work/.git:ro"] if git.is_dir() else []
+# ------------------------------------------------------------------ staging copy
+# ignored dependency dirs mounted read-only (tests need them; the worker cannot plant anything in them)
+DEP_DIRS = ("node_modules", ".venv", "venv", ".dart_tool", "vendor", ".gradle", "Pods")
+_SECRET_NAME = re.compile(r"^(\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?|\.credentials\.json|"
+                          r"id_(rsa|dsa|ecdsa|ed25519)|.*\.(pem|key|p12|pfx|keystore|jks))$", re.I)
+# paths something on the host runs or trusts without being asked: never taken back from the sandbox
+_PROTECTED_DIRS = {".claude", ".vscode", ".idea", ".devcontainer", ".husky", ".githooks"}
+_PROTECTED_FILES = {".mcp.json", ".envrc", ".gitmodules", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml"}
+_AGENT_TRUSTED = re.compile(r"^(state|gates|security)\.json$|^verdict-.*\.json$|^workers\.jsonl$", re.I)
 
 
-def git_view(cwd: Path) -> dict[str, str] | None:
-    """What the host's git sees in the working tree: {path: status}. Asked to git itself (not a file walk), so it is
-    exactly what a later `git add -A` would take: an embedded repo shows as `dir/` whatever its .git is called
-    (.GIT on a case-insensitive disk), however deep, inside any folder. fsmonitor, hooks and the untracked cache are
-    off, and submodule configs are not read."""
-    if not (cwd / ".git").exists():
-        return None
+def _bad_component(c: str) -> bool:
+    """A name that git or Windows may take as .git (case, trailing dots/spaces, 8.3 short name) or that is not a
+    plain name (alternate data stream, traversal)."""
+    low = c.lower().rstrip(" .")
+    return low in ("", ".git") or c in (".", "..") or ":" in c or "\\" in c or re.fullmatch(r"git~\d+", low) is not None
+
+
+def _protected(rel: str) -> bool:
+    parts = rel.split("/")
+    low = [x.lower() for x in parts]
+    if any(x in _PROTECTED_DIRS for x in low[:-1]) or low[-1] in _PROTECTED_FILES or low[0] in _PROTECTED_DIRS:
+        return True
+    return low[0] == ".agent" and _AGENT_TRUSTED.match(parts[-1]) is not None
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _host_files(cwd: Path) -> list[str]:
+    """What goes in the copy: the host's own git view before the run (tracked + untracked, minus ignored). Run on the
+    host's repo before the sandbox exists, fsmonitor and hooks off. Not a git repo: every file."""
     git = which("git")
-    if not git:
-        raise IsolationError("git no está en el PATH: no se puede revisar lo que dejó el worker")
-    r = subprocess.run([git, "-C", str(cwd), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
-                        "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "-uall",
-                        "--ignore-submodules=all"], capture_output=True, timeout=600)
-    if r.returncode != 0:
-        raise IsolationError(f"git status falló: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
-    view = {}
-    for entry in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
-        if len(entry) > 3:
-            view[entry[3:]] = entry[:2]
-    return view
+    if (cwd / ".git").exists() and git:
+        r = subprocess.run([git, "-C", str(cwd), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                            "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True,
+                           timeout=600)
+        if r.returncode != 0:
+            raise IsolationError(f"git ls-files falló: {r.stderr.decode('utf-8', 'replace').strip()[:300]}")
+        listed = [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x]
+        if (cwd / ".agent").is_dir() and not (cwd / ".agent").is_symlink():  # ignored, but the task's spec lives there
+            listed.append(".agent")
+    else:
+        listed = [p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if not p.is_dir()]
+    out = []
+    for rel in dict.fromkeys(listed):
+        full = cwd / rel
+        if full.is_dir() and not full.is_symlink():  # a submodule: its files, never its .git
+            for root, dirs, files in os.walk(full):
+                dirs[:] = [d for d in dirs if not _bad_component(d)]
+                out += [(Path(root) / f).relative_to(cwd).as_posix() for f in files]
+        else:
+            out.append(rel)
+    return out
 
 
-def quarantine_new(cwd: Path, before: dict[str, str] | None, run_id: str) -> list[str]:
-    """After the run: a new embedded repo (an untracked `dir/` in git's own view) gets its git dir renamed, so a host
-    `git add -A` cannot register it as a gitlink whose config then runs on the host. New or retyped symlinks are
-    reported (agentic-dev's own reports never follow them). Anything that cannot be checked is an alert, never a pass."""
-    alerts: list[str] = []
-    try:
-        after = git_view(cwd)
-    except (IsolationError, OSError, subprocess.SubprocessError) as e:
-        return [f"no se pudo revisar el árbol tras la corrida: {e}"]
-    if after is None or before is None:
-        return alerts
-    for path, st in sorted(after.items()):
-        if before.get(path) == st:
+def make_staging(cwd: Path, dst: Path) -> tuple[dict[str, str], list[str]]:
+    """Copy the host tree into `dst`: regular files only (a symlink could pull a host file in), no secrets, no .git.
+    Returns ({rel: sha256}, mounted dependency dirs)."""
+    manifest: dict[str, str] = {}
+    dst.mkdir(parents=True)
+    for rel in _host_files(cwd):
+        parts = rel.split("/")
+        if any(_bad_component(x) for x in parts) or _SECRET_NAME.match(parts[-1]) or parts[0] in DEP_DIRS:
             continue
-        full = cwd / path.rstrip("/")
-        try:
-            if st == "??" and path.endswith("/"):
-                gits = [c for c in full.iterdir() if c.name.lower() == ".git"]
-                for g in gits:  # moved out of the repo: a later `git add -A` must not take it, not even as files
-                    dst = STATE_DIR / "quarantine" / run_id / path.rstrip("/") / g.name
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(g), str(dst))
-                    alerts.append(f"repo git anidado creado por el worker: {path} → su {g.name} se movió a {dst}")
-                if not gits:
-                    alerts.append(f"git ve un repo anidado en {path} y no se encontró su .git: revisarlo a mano")
-            elif full.is_symlink():
-                alerts.append(f"symlink creado por el worker: {path} → {os.readlink(full)}")
-        except OSError as e:
-            alerts.append(f"no se pudo revisar {path}: {e}")
+        src = cwd / rel
+        if src.is_symlink() or not src.is_file():
+            continue
+        out = dst / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out)
+        manifest[rel] = _sha(out)
+    deps = [d for d in DEP_DIRS if (cwd / d).is_dir() and not (cwd / d).is_symlink()]
+    return manifest, deps
+
+
+def _special(path: Path) -> bool:
+    """Not a plain regular file or directory: a symlink, or (on Windows) any reparse point. A symlink created inside
+    the container on a Windows bind mount is a WSL reparse point that is_symlink() does not report."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        return True
+    return not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))
+
+
+def _quarantine(src: Path, qdir: Path, rel: str) -> Path:
+    out = qdir / rel
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if _special(src):
+            try:
+                target = os.readlink(src)
+            except (OSError, ValueError):  # a WSL reparse point is not a Windows symlink
+                target = "(destino ilegible)"
+            out.with_name(out.name + ".link.txt").write_text(target, encoding="utf-8")
+        else:
+            shutil.copy2(src, out)
+    except (OSError, ValueError) as e:
+        out.with_name(out.name + ".error.txt").write_text(str(e), encoding="utf-8")
+    return out
+
+
+def apply_back(cwd: Path, staging: Path, manifest: dict[str, str], deps: list[str], qdir: Path) -> list[str]:
+    """Take the worker's file changes back to the host. Never applied (kept in `qdir`, reported): symlinks, anything
+    under a .git-like name, protected paths, secrets, and files the host changed during the run. Applied: regular
+    files, written without following symlinks on the host. Pure Python: nothing the worker left is executed."""
+    alerts: list[str] = []
+    seen: set[str] = set()
+
+    def hold(src: Path, rel: str, why: str) -> None:
+        alerts.append(f"{rel}: {why}; no se aplicó (copia en {_quarantine(src, qdir, rel)})")
+
+    for root, dirs, files in os.walk(staging):
+        here = Path(root)
+        rel_dir = here.relative_to(staging).as_posix()
+        keep = []
+        for d in dirs:
+            rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+            full = here / d
+            if _special(full):
+                hold(full, rel, "symlink creado en el sandbox")
+            elif rel_dir == "." and (d == ".git" or d in deps):
+                continue  # mount points of the read-only host .git and dependency dirs
+            elif _bad_component(d):
+                if any(full.iterdir()):
+                    alerts.append(f"{rel}: repo git (o nombre equivalente a .git) creado en el sandbox; se descartó")
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        for f in files:
+            rel = f if rel_dir == "." else f"{rel_dir}/{f}"
+            full = here / f
+            seen.add(rel)
+            try:
+                if _special(full):
+                    hold(full, rel, "symlink o archivo especial creado en el sandbox")
+                    continue
+                sha = _sha(full)
+            except OSError as e:
+                hold(full, rel, f"no se pudo leer ({e})")
+                continue
+            if manifest.get(rel) == sha:
+                continue
+            if _bad_component(f) or _SECRET_NAME.match(f):
+                hold(full, rel, "nombre reservado o de secreto")
+            elif _protected(rel):
+                hold(full, rel, "ruta protegida (el host la ejecuta o confía en ella)")
+            else:
+                _apply_one(cwd, rel, full, manifest.get(rel), alerts, hold)
+    for rel in sorted(set(manifest) - seen):
+        if _protected(rel):
+            alerts.append(f"{rel}: el worker lo borró; es una ruta protegida, no se borró en el host")
+            continue
+        _apply_one(cwd, rel, None, manifest[rel], alerts, hold)
     return alerts
+
+
+def _apply_one(cwd: Path, rel: str, new: Path | None, base: str | None, alerts: list[str], hold) -> None:
+    from .util import safe_write
+    target = cwd / rel
+    try:
+        for p in [target, *target.parents]:
+            if p == cwd:
+                break
+            if p.is_symlink():
+                raise OSError(f"symlink en la ruta del host: {p}")
+        current = _sha(target) if target.is_file() else None
+        if current != base:  # the host changed it during the run: the host's version wins
+            if new is not None:
+                hold(new, rel, "el host lo cambió durante la corrida")
+            else:
+                alerts.append(f"{rel}: el worker lo borró pero el host lo cambió durante la corrida; no se borró")
+            return
+        if new is None:
+            target.unlink(missing_ok=True)
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        safe_write(target, new.read_bytes(), root=cwd)
+        if os.name != "nt" and os.stat(new).st_mode & 0o100:
+            target.chmod(target.stat().st_mode | 0o111)
+    except OSError as e:
+        if new is not None:
+            hold(new, rel, f"no se pudo escribir en el host ({e})")
+        else:
+            alerts.append(f"{rel}: no se pudo borrar en el host ({e})")
 
 
 def _framework_copy(dst: Path) -> Path:
@@ -199,12 +331,21 @@ def _framework_copy(dst: Path) -> Path:
     return dst
 
 
+def _chmod_retry(func, path, _exc) -> None:
+    """rmtree onerror: git objects (and Windows read-only files) need write permission to be removed."""
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
 def _remove(d: Path, tries: int = 5) -> bool:
     """Docker Desktop releases a bind mount's handles a moment after the container exits: retry, then give up
     (the next run prunes it)."""
     target = "\\\\?\\" + str(d.resolve()) if os.name == "nt" else d  # paths past MAX_PATH (synced plugin caches)
     for i in range(tries):
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(target, onerror=_chmod_retry)
         if not d.exists():
             return True
         time.sleep(0.5 * (i + 1))
@@ -261,6 +402,17 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         raise IsolationError(f"sin credenciales para el contenedor: ni {', '.join(TOKEN_VARS)} ni {cred}")
     run_id = uuid.uuid4().hex[:12]
     _prune_stale(STATE_DIR / "isolation")
+    git = cwd / ".git"
+    if git.is_file():
+        print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",
+              file=sys.stderr)
+    work = STATE_DIR / "isolation" / f"{run_id}-work"  # .deadline next to the tree, never inside /work
+    try:
+        manifest, deps = make_staging(cwd, work / "tree")
+    except (OSError, IsolationError, subprocess.SubprocessError) as e:
+        _remove(work)
+        raise IsolationError(f"no se pudo copiar el repo al sandbox: {e}") from None
+    (work / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
     cfg = STATE_DIR / "isolation" / run_id
     cfg.mkdir(parents=True)
     (cfg / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
@@ -269,12 +421,12 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             _access_only_copy(cred, cfg / ".credentials.json", timeout)
         except IsolationError:
             _remove(cfg)
+            _remove(work)
             raise
     settings = STATE_DIR / "isolation" / f"{run_id}.settings.json"  # mounted read-only: the worker cannot edit its hooks
     settings.write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
     fw = _framework_copy(cfg.with_name(f"{run_id}-fw"))
     (fw / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
-    before = git_view(cwd)
     name = f"agentic-worker-{run_id}"
     uid, gid = (os.getuid(), os.getgid()) if os.name != "nt" else (1000, 1000)
     argv = [docker, "run", "--rm", "-i", "--name", name, "--init",
@@ -282,8 +434,9 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             "--memory", "4g", "--cpus", "2",
             # root fs read-only; writable scratch in RAM only
             "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--tmpfs", f"/home/node:uid={uid},gid={gid},mode=0700",
-            "-v", f"{cwd}:/work", "-w", "/work",
-            *_git_mounts(cwd),
+            "-v", f"{work / 'tree'}:/work", "-w", "/work",
+            *(["-v", f"{git}:/work/.git:ro"] if git.is_dir() else []),
+            *[a for d in deps for a in ("-v", f"{cwd / d}:/work/{d}:ro")],
             "-v", f"{cfg}:{CONTAINER_CFG}",
             # account-synced plugins land in RAM, never on the host (and never in the credentials dir we delete)
             "--tmpfs", f"{CONTAINER_CFG}/plugins:uid={uid},gid={gid},mode=0700",
@@ -302,17 +455,28 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
              "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
     env = {k: v for k, v in environ.items() if k not in TOKEN_VARS or k in tokens}
 
-    def cleanup() -> None:
+    def stop() -> None:
+        try:  # the container must be gone before its tree is read back
+            subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def cleanup() -> list[str]:
+        stop()
         _remove(cfg)
         _remove(fw)
         settings.unlink(missing_ok=True)
-        for a in quarantine_new(cwd, before, run_id):
+        try:
+            alerts = apply_back(cwd, work / "tree", manifest, deps, STATE_DIR / "quarantine" / run_id)
+        except OSError as e:  # never lose the worker's work: keep the copy
+            alerts = [f"no se pudieron traer los cambios del sandbox ({e}); la copia quedó en {work / 'tree'}"]
+        else:
+            _remove(work)
+        for a in alerts:
             print(f"ALERTA sandbox: {a}", file=sys.stderr)
+        return alerts
 
-    def on_timeout() -> None:
-        subprocess.run([docker, "kill", name], capture_output=True, timeout=60)
-
-    return Plan(argv, env, cwd, cleanup, on_timeout)
+    return Plan(argv, env, cwd, cleanup, stop)
 
 
 # ------------------------------------------------------------------ wsl

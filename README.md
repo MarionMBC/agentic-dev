@@ -264,7 +264,7 @@ digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
-| el repo en `/work` (lectura y escritura), con **todo `.git` en solo lectura** | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| una **copia** del repo en `/work` (sin archivos ignorados, sin `.env` ni otros secretos, sin symlinks); el `.git` del host y `node_modules`/`.venv`… en solo lectura | tu repo real, tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
 | solo el **access token** del perfil, sin el refresh token (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
 | el framework y su settings de hooks, en solo lectura | los plugins sincronizados de la cuenta (van a un tmpfs) |
 
@@ -279,18 +279,24 @@ error.
   de larga duración, y nunca se copia nada de vuelta al host. Si el access token vence antes del `--timeout`, la
   corrida se rechaza: abre `claude` en el host para renovarlo, o usa `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
   que es lo recomendado para corridas largas.
-- **Git**: `.git` es de solo lectura. El worker edita los archivos y puede usar `git log`/`diff`, pero no commitea:
-  commitea el host después de revisar. Un `.git` escribible compartido con el host no se puede proteger de a partes
-  (`commondir`, gitlinks a repos anidados, `alternates`, `info/exclude`… cada uno hace que el siguiente git del host
-  ejecute o esconda lo plantado). Al terminar, el host le pregunta a git qué ve en el árbol (`git status -uall`
-  con fsmonitor y hooks apagados), sin recorrer archivos por su cuenta. Así se ve lo mismo que tomaría un `git add -A`:
-  - **Repos git anidados nuevos**, a cualquier profundidad y en cualquier carpeta (también `.GIT` en un disco que no
-    distingue mayúsculas): su git dir se mueve a `~/.agentic-dev/quarantine/<id>/`.
-  - **Symlinks nuevos**: se reportan como `ALERTA sandbox`.
-  - **Si la revisión falla**: es una alerta, nunca un «todo bien».
+- **El host nunca presta su árbol.** El worker trabaja sobre una copia (staging) con los archivos versionados y sin
+  versionar del repo, sin los ignorados. `.agent/` sí se incluye, para que el worker lea el spec. Al terminar, el host
+  compara la copia con el manifiesto que hizo al copiar, en Python y sin correr git sobre lo que dejó el worker. Solo
+  aplica archivos regulares nuevos, modificados o borrados. **No aplica**, y deja una copia en
+  `~/.agentic-dev/quarantine/<id>/` con una `ALERTA sandbox` (que también queda en `workers.jsonl` y en el reporte
+  del worker):
+  - symlinks y archivos especiales;
+  - cualquier ruta con un nombre que git o Windows puedan tomar por `.git` (`.GIT`, `.git.`, `git~1`): así no entran
+    repos anidados, gitfiles repuntados ni submódulos alterados;
+  - rutas que el host ejecuta o en las que confía sin pedirlo: `.claude/`, `.mcp.json`, `.vscode/`, `.idea/`,
+    `.devcontainer/`, `.husky/`, `.githooks/`, `.envrc`, `.gitmodules`, `.pre-commit-config.yaml`, `lefthook.yml`,
+    y el estado, los gates, la seguridad y los veredictos de las tareas en `.agent/`;
+  - nombres de secretos (`.env`, `*.pem`, `id_rsa`…);
+  - archivos que tú cambiaste en el host durante la corrida: gana tu versión.
 
-  Los reportes del worker (`claude-NN-*.md`, `verdict-*.json`, `security-ai.md`) nunca se escriben a través de un
-  symlink.
+  Si un worker tenía que tocar una de esas rutas a propósito, el cambio está en la cuarentena para copiarlo a mano.
+- **Git**: el `.git` del host entra en solo lectura, para `git log` y `git diff`. El worker no commitea: commitea el
+  host después de revisar.
 - **Framework**: el contenedor monta una copia propia del framework, así que si el repo de trabajo es el propio
   agentic-dev, editar `/work/agentic_dev` no cambia el guard.
 - **Limpieza**: cada corrida anota su plazo (con tope), y una corrida caída la limpia la siguiente.
@@ -305,6 +311,8 @@ Límites:
   después corren `agentic-dev gates` o tus tests. Revisa el diff antes de correr gates de una corrida no confiable.
 - Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que git no funciona ahí; usa un
   clon.
+- Las dependencias ignoradas fuera de `node_modules`, `.venv`, `venv`, `.dart_tool`, `vendor`, `.gradle` y `Pods` no
+  entran en la copia: el worker las tiene que instalar adentro.
 - `npm install -g` de claude-code fija la versión, no sus dependencias transitivas.
 
 `--isolation wsl` corre `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` o `workers.wsl_distro`), con el

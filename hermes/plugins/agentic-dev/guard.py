@@ -60,7 +60,8 @@ _READ_VERB = re.compile(rf"\b({_READ_VERBS})\b", re.I)
 _COPYISH_VERB = re.compile(rf"\b({_READ_VERBS}|cd|pushd|cp|mv|rsync|scp|Copy-Item|ln|install)\b", re.I)
 _ENV_TOKEN = re.compile(rf"(^|[\s\\/'\"<=@])({_ENV_RX})", re.I)
 # Claude's OAuth file, or a glob that can expand to it
-_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.cr(ed[\w-]*|e)?[*?\[][^\s'\"]*)", re.I)
+_CRED_TOKEN = re.compile(r"(?<![\w-])(\.credentials\.json\b|\.cr(ed[\w-]*|e)?[*?\[][^\s'\"]*|"
+                         r"\.c[*?\[][^\s'\"]*edential[^\s'\"]*)", re.I)
 # a Claude config dir under a home (where .credentials.json lives), itself or a glob directly inside it; the
 # project's own .claude/ (commands, settings) and ~/.claude/commands/x.md are fine
 _HOME = r"(~|\$HOME|\$\{HOME\}|%USERPROFILE%|/home/[^/\s'\"]+|/root|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s'\"]+)"

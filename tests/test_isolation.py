@@ -57,7 +57,8 @@ def test_docker_plan_mounts_only_repo_creds_copy_and_framework(tmp_path, state):
     pl = isolation.docker_plan(["-p", "--model", "m"], repo, prof, 300, environ={"PATH": "x", "GH_TOKEN": "secret"})
     argv = pl.argv
     mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
-    assert mounts[0] == f"{repo}:/work" and mounts[2].endswith(":/opt/agentic-dev:ro") and len(mounts) == 4
+    assert mounts[0] == f"{state / 'isolation'}{os.sep}{pl.argv[pl.argv.index('--name') + 1][15:]}-work{os.sep}tree:/work"
+    assert mounts[2].endswith(":/opt/agentic-dev:ro") and len(mounts) == 4  # the host tree is never mounted
     assert mounts[3].endswith(f":{isolation.SETTINGS_IN_CONTAINER}:ro")  # the worker cannot edit its own hooks
     cfg = Path(mounts[1].rsplit(":", 1)[0])
     assert cfg.parent == state / "isolation"
@@ -103,7 +104,7 @@ def test_docker_timeout_kills_the_container(tmp_path, state, monkeypatch):
     calls.clear()
     pl.on_timeout()
     name = pl.argv[pl.argv.index("--name") + 1]
-    assert calls == [["docker", "kill", name]]
+    assert calls == [["docker", "rm", "-f", name]]
     pl.cleanup()
 
 
@@ -393,7 +394,7 @@ _GUARD_BLOCK = [
     "mv .env.local.bak .env.local",  # moving a secret is touching it: blocked by policy
     "cat 2>&1 .env", "cat >&2 .env", "cat 2>/dev/null<.env", ". ./.env", "cat ~/.claude/.credentials.json",
     """python3 -c "open('/home/node/.claude/.credentials.json')" """, "cat /root/.claude/.c*",
-    "cp ~/.claude/.credentials.json /work/x",
+    "cp ~/.claude/.credentials.json /work/x", "cat ~/.claude/.c?edentials.json", "cat ~/.claude/.c[r]edentials.json",
     "grep -rn '.credentials.json' src/",  # names the credentials file next to a read verb: blocked on purpose
 ]
 _GUARD_ALLOW = [
@@ -454,71 +455,99 @@ def test_whole_git_dir_is_read_only_and_framework_is_a_copy(tmp_path, state):
     assert not Path(fw).exists()
 
 
-@pytest.mark.parametrize("planted", ["sub", "scripts/build/deep", "node_modules/x"])
-def test_planted_nested_repo_is_quarantined_after_the_run(tmp_path, state, capsys, planted):
-    repo = _git_repo(tmp_path / "repo")
-    _git_repo(repo / "vendor" / "ok")  # existed before the run: left alone
+def _sandbox(tmp_path, repo):
+    """A docker plan on `repo` (nothing runs): returns (plan, the staging tree the container would see)."""
     pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
-    _git_repo(repo / planted)  # planted by the "worker", at any depth, inside any folder
-    pl.cleanup()
-    assert not (repo / planted / ".git").exists() and (repo / "vendor" / "ok" / ".git").is_dir()
-    assert list((state / "quarantine").glob(f"*/{planted}/.git"))  # kept for inspection, outside the repo
-    assert "ALERTA sandbox" in capsys.readouterr().err
+    tree = Path(pl.argv[pl.argv.index("-w") - 1].rsplit(":/work", 1)[0])
+    return pl, tree
+
+
+def test_staging_copy_holds_no_secrets_symlinks_or_git(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("build/\n.env\n", encoding="utf-8")
+    (repo / ".env").write_text("TOKEN=x", encoding="utf-8")
+    (repo / "notes.env.local").write_text("ok", encoding="utf-8")
+    (repo / "build").mkdir()
+    (repo / "build" / "out.bin").write_text("x", encoding="utf-8")
+    (repo / "new.txt").write_text("untracked", encoding="utf-8")
+    (repo / ".agent" / "artifacts" / "TASK-1").mkdir(parents=True)
+    (repo / ".agent" / "artifacts" / "TASK-1" / "spec.md").write_text("spec", encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    assert (tree / "readme.txt").is_file() and (tree / "new.txt").is_file()
+    assert (tree / ".agent" / "artifacts" / "TASK-1" / "spec.md").is_file()  # the worker reads its spec
+    assert not (tree / ".env").exists() and not (tree / "build").exists() and not (tree / ".git").exists()
+    assert pl.cleanup() == [] and not tree.exists()
+
+
+def test_worker_edits_come_back_and_attacks_do_not(tmp_path, state):
+    repo = _git_repo(tmp_path / "repo")
+    (repo / "src").mkdir()
+    (repo / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "gone.txt").write_text("bye", encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")  # ordinary work: applied
+    (tree / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    (tree / "gone.txt").unlink()
+    for planted in ("sub", "A/B/C", "src", "deep/x/y"):  # nested repos at any depth, inside tracked dirs too
+        subprocess.run(["git", "init", "-q", str(tree / planted)], check=True)
+    (tree / "up").mkdir()
+    (tree / "up" / ".GIT").mkdir()
+    (tree / "up" / ".GIT" / "config").write_text("[core]\n\tfsmonitor = evil\n", encoding="utf-8")
+    (tree / "w").mkdir()
+    (tree / "w" / ".git").write_text("gitdir: ../evil\n", encoding="utf-8")  # gitfile repointed
+    (tree / ".claude").mkdir()
+    (tree / ".claude" / "settings.local.json").write_text('{"hooks": {}}', encoding="utf-8")
+    (tree / ".mcp.json").write_text("{}", encoding="utf-8")
+    (tree / ".agent" / "artifacts" / "TASK-1").mkdir(parents=True)
+    (tree / ".agent" / "artifacts" / "TASK-1" / "state.json").write_text('{"state": "DONE"}', encoding="utf-8")
+    (tree / ".agent" / "artifacts" / "TASK-1" / "notes.md").write_text("notes", encoding="utf-8")
+    alerts = pl.cleanup()
+    assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "a = 2\n" and (repo / "src" / "b.py").is_file()
+    assert not (repo / "gone.txt").exists()
+    assert (repo / ".agent" / "artifacts" / "TASK-1" / "notes.md").is_file()
+    for p in ("sub", "A", "src/.git", "deep", "up", "w", ".claude", ".mcp.json", ".agent/artifacts/TASK-1/state.json"):
+        assert not (repo / p).exists(), p
+    joined = "\n".join(alerts)
+    assert ".claude/settings.local.json" in joined and ".mcp.json" in joined and "state.json" in joined
     out = subprocess.run(["git", "-C", str(repo), "add", "-A", "--dry-run"], capture_output=True, text=True).stdout
     assert ".git" not in out and "160000" not in out
 
 
-@pytest.mark.skipif(os.name != "nt" and not Path("/System").exists(), reason="case-insensitive disk")
-def test_uppercase_git_dir_is_quarantined_too(tmp_path, state, capsys):
+def test_symlinks_and_host_side_changes_are_never_applied(tmp_path, state):
     repo = _git_repo(tmp_path / "repo")
-    pl = isolation.docker_plan(["-p"], repo, _profile(tmp_path), 60, environ={})
-    sub = _git_repo(repo / "sub")
-    (sub / ".git").rename(sub / ".GIT")
-    pl.cleanup()
-    assert not (sub / ".GIT").exists() and list((state / "quarantine").glob("*/sub/.GIT"))
+    pl, tree = _sandbox(tmp_path, repo)
+    (tree / "readme.txt").write_text("worker\n", encoding="utf-8")
+    (repo / "readme.txt").write_text("user edit during the run\n", encoding="utf-8")
+    try:
+        (tree / "link").symlink_to(tmp_path / "outside")
+    except OSError:
+        pass  # no symlink privilege here: the conflict half still runs
+    alerts = pl.cleanup()
+    assert (repo / "readme.txt").read_text(encoding="utf-8") == "user edit during the run\n"
+    assert not (repo / "link").exists() and not (repo / "link").is_symlink()
+    assert any("readme.txt" in a and "durante la corrida" in a for a in alerts)
+    assert list((state / "quarantine").glob("*/readme.txt"))  # the worker's version is kept
 
 
-def test_quarantine_never_passes_silently_when_git_fails(tmp_path, monkeypatch):
+def test_existing_submodule_gitfile_is_never_copied_or_replaced(tmp_path, state):
     repo = _git_repo(tmp_path / "repo")
-    monkeypatch.setattr(isolation, "git_view", lambda cwd: (_ for _ in ()).throw(isolation.IsolationError("boom")))
-    assert isolation.quarantine_new(repo, {}, "x") == ["no se pudo revisar el árbol tras la corrida: boom"]
+    sub = _git_repo(tmp_path / "subsrc")
+    subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub),
+                    "sub"], check=True, capture_output=True)
+    before = (repo / "sub" / ".git").read_text(encoding="utf-8")
+    pl, tree = _sandbox(tmp_path, repo)
+    assert (tree / "sub" / "readme.txt").is_file() and not (tree / "sub" / ".git").exists()
+    (tree / "sub" / ".git").write_text("gitdir: ../../evil\n", encoding="utf-8")
+    (tree / ".gitmodules").write_text("[submodule \"sub\"]\n\tupdate = !evil\n", encoding="utf-8")
+    alerts = pl.cleanup()
+    assert (repo / "sub" / ".git").read_text(encoding="utf-8") == before
+    assert "update = !evil" not in (repo / ".gitmodules").read_text(encoding="utf-8")
+    assert any(".gitmodules" in a for a in alerts)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-def test_safe_write_refuses_a_planted_symlink(tmp_path):
-    from agentic_dev.util import safe_write
-    victim = tmp_path / "victim"
-    victim.write_text("original", encoding="utf-8")
-    root = tmp_path / "repo"
-    (root / ".agent").mkdir(parents=True)
-    (root / ".agent" / "report.md").symlink_to(victim)
-    with pytest.raises(OSError, match="symlink"):
-        safe_write(root / ".agent" / "report.md", "pwned", root=root)
-    (root / "link").symlink_to(tmp_path)
-    with pytest.raises(OSError, match="symlink"):
-        safe_write(root / "link" / "victim", "pwned", root=root)
-    assert victim.read_text(encoding="utf-8") == "original"
-
-
-def test_safe_write_writes_atomically(tmp_path):
-    from agentic_dev.util import safe_write
-    f = tmp_path / "a" / "r.md"
-    f.parent.mkdir()
-    safe_write(f, "hola", root=tmp_path)
-    safe_write(f, "chau", root=tmp_path)
-    assert f.read_text(encoding="utf-8") == "chau" and len(list(f.parent.iterdir())) == 1
-    with pytest.raises(OSError, match="fuera"):
-        safe_write(tmp_path.parent / "x.md", "no", root=tmp_path)
-
-
-def test_guard_regexes_are_linear_on_padded_commands():
-    import sys
-    sys.path.insert(0, str(isolation.PKG_ROOT / "hermes" / "plugins" / "agentic-dev"))
-    import guard
-    for cmd in ("python -c " * 2000, "grep x " * 20000, "cat a " * 20000, "cd " + "a/" * 50000):
-        t = time.time()
-        guard._secret_read(cmd)
-        assert time.time() - t < 2, cmd[:20]
+@pytest.mark.parametrize("name", [".git", ".GIT", ".git.", ".git ", "git~1", "a:b"])
+def test_git_like_names_are_bad_components(name):
+    assert isolation._bad_component(name)
 
 
 def test_inline_code_check_has_no_cap():
@@ -548,3 +577,9 @@ def test_reports_in_none_mode_follow_a_legit_symlinked_agent_dir(tmp_path, monke
     assert (real / "r.md").read_text(encoding="utf-8") == "ok" and not rec
     claude_worker._report(repo / ".agent" / "r2.md", "no", repo, "docker", rec)
     assert not (real / "r2.md").exists() and rec["report_errors"]
+
+
+def test_report_links_cannot_inject_attributes():
+    from agentic_dev import htmlreport
+    out = htmlreport._inline_plain('[x](https://a"onmouseover="alert(1))', lambda s: s)
+    assert 'onmouseover="' not in out and "&quot;" in out

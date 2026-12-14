@@ -41,11 +41,11 @@ def _inline(text: str, img_src) -> str:
 
 
 def _inline_plain(text: str, img_src) -> str:
-    t = html.escape(text, quote=False)
+    t = html.escape(text, quote=True)  # quotes too: a worker-written link cannot break out of href="…"
 
     def img(m):
         alt, src = m.group(1), html.unescape(m.group(2))
-        return f'<figure><img alt="{html.escape(alt)}" src="{img_src(src)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+        return f'<figure><img alt="{html.escape(alt)}" src="{html.escape(img_src(src))}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
 
     t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
     t = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)

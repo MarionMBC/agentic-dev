@@ -5,10 +5,19 @@
 ### Workers aislados (TASK-007)
 - **`agentic-dev claude … --isolation docker|wsl`** (o `AGENTIC_DEV_WORKER_ISOLATION` / `workers.isolation`).
 - **docker**: imagen `agentic-dev-worker:2.1.337` (`docker/worker.Dockerfile`, Node 22 por digest, claude-code
-  2.1.337), que se construye sola. El worker solo ve el repo en `/work`, una copia descartable de las credenciales y
-  el framework en solo lectura, sin conectores de claude.ai (`--strict-mcp-config`). Corre con `--cap-drop ALL`,
-  `no-new-privileges` y límites de memoria, CPU y procesos. Hay `timeout` dentro del contenedor y `docker kill` como
-  respaldo. La copia se borra siempre, y los restos de corridas caídas se limpian.
+  2.1.337), que se construye sola. **El worker trabaja sobre una copia del repo**, sin archivos ignorados, secretos,
+  symlinks ni `.git`. El `.git` del host y las dependencias ignoradas conocidas entran en solo lectura. Al terminar, el
+  host aplica en Python solo los archivos regulares cambiados. Deja fuera, en cuarentena y con alerta:
+  - symlinks;
+  - nombres equivalentes a `.git`;
+  - rutas que el host ejecuta (`.claude/`, `.mcp.json`, `.vscode/`, `.gitmodules`, hooks…);
+  - el estado de las tareas;
+  - los archivos que el host cambió durante la corrida.
+
+  Las alertas quedan en `workers.jsonl` y en el reporte del worker. Además: credenciales en una carpeta descartable, el
+  framework en solo lectura, sin conectores de claude.ai (`--strict-mcp-config`), `--cap-drop ALL`,
+  `no-new-privileges` y límites de memoria, CPU y procesos. Hay `timeout` dentro del contenedor y `docker rm -f` como
+  respaldo. Todo se borra siempre, y los restos de corridas caídas se limpian.
 - **wsl**: `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` / `workers.wsl_distro`), con los tokens
   reenviados por `WSLENV`. La distro se valida y se rechaza `docker-desktop`. Aísla las herramientas y los procesos,
   no los archivos.
@@ -16,11 +25,10 @@
   se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
 - El contenedor recibe solo el access token, sin refresh token, y nunca se copia nada de vuelta al host. Un token que
   vence antes del `--timeout` se rechaza con instrucciones.
-- Endurecimiento: `--read-only` con tmpfs y **todo `.git` en solo lectura**: el worker no commitea, commitea el host.
-  Al terminar, el host le pregunta a git qué ve en el árbol. El git dir de los repos anidados nuevos se mueve a
-  `~/.agentic-dev/quarantine/` y los symlinks nuevos se reportan. Los reportes del worker no se escriben a través de
-  symlinks (`util.safe_write`). El framework se monta como copia propia y su settings de hooks
-  va en solo lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete.
+- Endurecimiento: `--read-only` con tmpfs. El framework se monta como copia propia y su settings de hooks va en solo
+  lectura. El guard corre con `/usr/bin/python3 -I`, así que no se puede reemplazar plantando un paquete. Los reportes
+  del worker no se escriben a través de symlinks (`util.safe_write`).
+- Reporte HTML: los links escapan comillas, así que un texto del worker no puede inyectar atributos (`onmouseover`).
 - La imagen base declara Node 22.24.0, que incluye el fix de CVE-2026-111497.
 - WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
 - El tag de la imagen incluye un hash del Dockerfile.

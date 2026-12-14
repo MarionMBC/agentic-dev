@@ -278,6 +278,7 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
     mid = resolve_model(model)
     label = re.sub(r"[^\w-]", "_", label or "") or "worker"  # used in file names inside the task dir
     start = time.time()
+    alerts: list[str] = []
     if isolation == "none":
         cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
         code, out, err = _run(cmd, cwd, worker_env(os.environ), prompt, timeout)
@@ -291,7 +292,7 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         try:  # host deadline a bit past the in-sandbox `timeout`; _run stops the sandbox on timeout/Ctrl+C/crash
             code, out, err = _run(pl.argv, pl.cwd, pl.env, prompt, timeout + 90, on_timeout=pl.on_timeout)
         finally:
-            pl.cleanup()
+            alerts = pl.cleanup() or []
     secs = round(time.time() - start, 1)
     parsed: dict = {}
     try:
@@ -307,6 +308,8 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
            "cost_usd": parsed.get("total_cost_usd"), "turns": parsed.get("num_turns"),
            "session_id": parsed.get("session_id"), "prompt": redact(prompt[:300]), "isolation": isolation,
            "task": (m.group(0) if task_dir and (m := re.match(r"TASK-\d+", task_dir.name)) else None)}
+    if alerts:
+        rec["sandbox_alerts"] = alerts
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with WORKERS_LOG.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -315,7 +318,9 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
         _report(task_dir / f"claude-{n:02d}-{label}.md",
                    f"# Worker Claude · {label}\n\n- modelo: `{mid}`\n- exit: {code} · {secs}s · turnos {rec['turns']} · "
                    f"costo {rec['cost_usd']}\n- sesión: `{rec['session_id']}`\n\n## Encargo\n\n{redact(prompt)}\n\n"
-                f"## Resultado\n\n{result_text}\n", cwd, isolation, rec)
+                f"## Resultado\n\n{result_text}\n"
+                + ("\n## Alertas del sandbox (cambios no aplicados)\n\n" + "\n".join(f"- {a}" for a in alerts) + "\n"
+                   if alerts else ""), cwd, isolation, rec)
     rec["result"] = result_text
     if verdict:
         v = structured.get("verdict") if isinstance(structured, dict) else None

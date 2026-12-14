@@ -574,8 +574,11 @@ def cmd_security_ai(root: Path, a) -> int:
     dst = td or root / ".agent" / "reports"
     dst.mkdir(parents=True, exist_ok=True)
     f = dst / ("security-ai.md" if td else "security-ai-latest.md")
-    safe_write(f, f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n{rec['result']}\n",
-               root=root)
+    try:
+        safe_write(f, f"# Security review IA (claude-code-security-review · {rec['model']})\n\nBase: `{base}`\n\n"
+                   f"{rec['result']}\n", root=root, refuse_links=mode != "none")
+    except OSError as e:  # the (paid) result still reaches the terminal
+        print(f"aviso: no se escribió {f.name}: {e}")
     print(rec["result"][-4000:])
     print(f"→ {f}")
     return 1 if rec["is_error"] else 0

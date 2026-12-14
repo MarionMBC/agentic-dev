@@ -1,6 +1,6 @@
 {
   "name": "agentic-dev",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Pipeline agentic-dev (spec, plan, implement, test, review, security, visual QA, artifact) para Claude Code: comandos /agentic-dev, subagentes reviewer y security-reviewer, hooks de guard y autonomía. Requiere el CLI agentic-dev en el PATH.",
   "author": {"name": "MarionMBC"},
   "homepage": "https://github.com/MarionMBC/agentic-dev",

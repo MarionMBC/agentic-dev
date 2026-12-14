@@ -538,17 +538,19 @@ def _remove(d: Path, tries: int = 5) -> bool:
     return False
 
 
-def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
+def stale_entries(base: Path, max_age_s: int = 6 * 3600, at_least: bool = False) -> list[Path]:
     """Throwaway config dirs (credential copies) left by a crashed or killed run. A run writes its own deadline
     (`.deadline`): a concurrent run with a long timeout is never pruned while it may still be going."""
     if not base.is_dir():
-        return
-    now = time.time()
+        return []
+    now, out = time.time(), []
     for d in base.iterdir():
         try:
+            if is_link_like(d):
+                continue
             if d.is_file() and d.name.endswith(".settings.json"):  # hook settings of a run that crashed
                 if now - d.stat().st_mtime > max_age_s:
-                    d.unlink(missing_ok=True)
+                    out.append(d)
                 continue
             if not d.is_dir():
                 continue
@@ -557,10 +559,31 @@ def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
                 deadline = min(float((d / ".deadline").read_text(encoding="utf-8")), mtime + 48 * 3600)
             except (OSError, ValueError):
                 deadline = mtime + max_age_s
+            if at_least:  # `clean`: never younger than max_age_s, whatever the run's own deadline said
+                deadline = max(deadline, mtime + max_age_s)
+            if (d / ".keep").exists():  # a sandbox copy that could not be moved to quarantine: quarantine rules
+                from .cleanup import _policy_days
+                deadline = max(deadline, mtime + _policy_days() * 86400)
             if now > deadline:
-                _remove(d, tries=1)
+                out.append(d)
         except OSError:
             pass
+    return out
+
+
+def remove_entry(d: Path) -> bool:
+    try:
+        if d.is_file():
+            d.unlink(missing_ok=True)
+            return True
+        return _remove(d, tries=1)
+    except OSError:
+        return False
+
+
+def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
+    for d in stale_entries(base, max_age_s):
+        remove_entry(d)
 
 
 # ------------------------------------------------------------------ docker
@@ -575,6 +598,9 @@ def ensure_image(timeout: int = 1800) -> None:
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if r.returncode != 0:
         raise IsolationError(f"docker build falló: {(r.stderr or r.stdout).strip()[-400:]}")
+    from . import cleanup
+    for img in cleanup.prune_worker_images(WORKER_IMAGE):  # ~1 GB each, never used again once the tag changed
+        print(f"borrada la imagen vieja {img}", flush=True)
 
 
 def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, environ: dict | None = None,
@@ -589,6 +615,8 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
         raise IsolationError(f"sin credenciales para el contenedor: ni {', '.join(TOKEN_VARS)} ni {cred}")
     run_id = uuid.uuid4().hex[:12]
     _prune_stale(STATE_DIR / "isolation")
+    from . import cleanup
+    cleanup.prune_quarantine()  # older than policy quarantine_days (14): nobody reviews it anymore
     git = cwd / ".git"
     if git.is_file():
         print("aviso: el repo es un worktree de git (.git es un archivo): git no funciona dentro del contenedor",
@@ -668,17 +696,29 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             if not gone:  # a live container could still swap files while the host reads them
                 raise IsolationError(f"no se pudo confirmar que el contenedor {name} terminó")
             alerts = apply_back(cwd, work / "tree", manifest, deps, qdir, task)
-        except Exception as e:  # never lose the worker's work: move the copy where no prune deletes it
+        except Exception as e:  # never lose the worker's work: keep the copy in quarantine (pruned after
+            # quarantine_days, and the alert says so)
             kept = qdir / "sandbox-tree"
             try:
                 kept.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(work / "tree", kept)
             except OSError:
                 kept = work / "tree"
-            alerts = [f"no se pudieron traer los cambios del sandbox ({type(e).__name__}: {e}); la copia quedó en {kept}"]
-        _remove(work)
+            from .cleanup import _policy_days
+            alerts = [f"no se pudieron traer los cambios del sandbox ({type(e).__name__}: {e}); la copia quedó en {kept}"
+                      + f" (se borra en {_policy_days()} días: rescatarla antes)"]
         for a in alerts:
             print(f"ALERTA sandbox: {a}", file=sys.stderr)
+        if alerts and f"la copia quedó en {work / 'tree'} " in alerts[0]:
+            # the move failed: the copy is still in the work dir, kept as long as a quarantine entry
+            try:
+                (work / ".keep").write_text("sandbox-tree", encoding="utf-8")
+            except OSError:
+                msg = f"no se pudo marcar {work} para conservarla: se borra en 24 h, rescatarla ya"
+                print(f"ALERTA sandbox: {msg}", file=sys.stderr)
+                alerts.append(msg)
+            return alerts
+        _remove(work)
         return alerts
 
     return Plan(argv, env, cwd, cleanup, stop)

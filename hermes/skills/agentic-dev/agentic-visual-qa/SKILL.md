@@ -38,6 +38,14 @@ Estado VISUAL_QA de tareas con `--ui`. Captura `before` en PLAN cuando sea útil
    `visual.md`. Compara contra `before`: una caída > 10 puntos en una pantalla tocada es hallazgo. `strict` usa
    `visual.lighthouse_min` (defecto performance 0.5, accessibility 0.9, best-practices 0.8, SEO 0.8).
 
+## No dejar basura
+- Todo ambiente que levantes para la tarea se registra **al crearlo**:
+  `agentic-dev env add <TASK> container|network|compose|image|worktree|dir|process <ref>` (base de datos en docker,
+  `docker compose up -p <proyecto>`, servidor dev en background por PID, worktree, carpeta de datos de prueba dentro
+  del temporal del sistema o de `.agent/tmp`). Se borra solo cuando la tarea llega a DONE; `--keep` si otra tarea lo
+  va a reutilizar. Los volúmenes de docker nunca se borran.
+- Scripts, sondas y archivos de un solo uso: en un directorio temporal, nunca en el repo; bórralos al terminar.
+
 ## Pitfalls
 - Declarar "verificado visualmente" sin haber abierto las capturas.
 - Confundir errores de consola preexistentes con nuevos: compara con `before` si existe.

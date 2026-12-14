@@ -48,6 +48,14 @@ Estado TEST (y retest tras FIX).
      sin dispositivo o emulador disponible → «no verificado en dispositivo», nunca «passed».
 6. Resultado: si algún gate falla estando la tarea en TEST, `agentic-dev gates --task` registra el fallo solo (exit 2 = FIX, exit 3 = BLOCKED → parar). No corras el runner de tests a mano en bucle: tras 3 corridas directas el guard lo bloquea. Devuelve PASS/FAIL + primera línea literal del error (sirve de `--signature`).
 
+## No dejar basura
+- Todo ambiente que levantes para la tarea se registra **al crearlo**:
+  `agentic-dev env add <TASK> container|network|compose|image|worktree|dir|process <ref>` (base de datos en docker,
+  `docker compose up -p <proyecto>`, servidor dev en background por PID, worktree, carpeta de datos de prueba dentro
+  del temporal del sistema o de `.agent/tmp`). Se borra solo cuando la tarea llega a DONE; `--keep` si otra tarea lo
+  va a reutilizar. Los volúmenes de docker nunca se borran.
+- Scripts, sondas y archivos de un solo uso: en un directorio temporal, nunca en el repo; bórralos al terminar.
+
 ## Pitfalls
 - Tests que prueban el mock, no el código.
 - Snapshot tests actualizados a ciegas.

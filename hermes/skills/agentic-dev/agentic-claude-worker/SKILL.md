@@ -40,7 +40,7 @@ converge, diseñar un plan, review crítico, security review. Preferir Opus 5.5 
 3. **Verifica tú** lo que el worker dice: `git diff`, `agentic-dev gates --task T`. El worker reporta; la máquina de
    estados decide.
 4. Paralelismo: varios workers a la vez solo sobre archivos disjuntos o en worktrees separados
-   (`git worktree add ../wt-T-a agentic/TASK-...`), lanzándolos en background con el tool de procesos.
+   (`git worktree add ../wt-T-a agentic/TASK-...`), lanzándolos en background con el tool de procesos. Registra cada worktree (`agentic-dev env add T worktree <ruta absoluta>`): se borra solo cuando la tarea llega a DONE.
 
 ## Pitfalls
 - Encargos vagos ("arregla el login") → el worker adivina. Da rutas, síntoma exacto y criterio de éxito.

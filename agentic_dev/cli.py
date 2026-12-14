@@ -11,7 +11,7 @@ from pathlib import Path
 from . import __version__
 import re
 
-from . import (artifacts, claude_worker, gates, isolation, knowledge, panel, quality, scaffold, security, skills_select,
+from . import (artifacts, claude_worker, cleanup, gates, isolation, knowledge, panel, quality, scaffold, security, skills_select,
                taskstate, visual, youtrack)
 from .discover import discover
 from .dockerize import plan_docker
@@ -279,15 +279,32 @@ def _task_merge(root: Path, st: dict, push: bool) -> int:
     msg = f"merge {st['merge_commit']} en {base} · rollback {rollback} · revertir: git revert -m 1 {st['merge_commit']}"
     if ncode != 0:
         msg += f" · git note FALLÓ (el ledger queda solo en el mensaje del merge): {nout[-200:]}"
+    base_pushed = False
     if push:
         code, out = _gitc(root, "push", "origin", base)
+        base_pushed = code == 0
         msg += " · push ok" if code == 0 else f" · push FALLÓ: {out[-300:]}"
-        _gitc(root, "push", "origin", name)
         if ncode == 0:
             code, out = _gitc(root, "push", "origin", f"refs/notes/{LEDGER_REF}")
             if code != 0:  # remote notes diverged (another machine): never force, report
                 msg += (f" · push de notes FALLÓ (`git fetch origin refs/notes/{LEDGER_REF}:refs/notes/ledger-origin && "
                         f"git notes --ref {LEDGER_REF} merge refs/notes/ledger-origin`): {out[-200:]}")
+    # the branch is merged and its head is in the ledger: it is never used again (recreate: git branch <name> <head>)
+    if not name.startswith("agentic/TASK-") or name == base:
+        dcode = 1  # only the task's own branch is ever deleted
+    elif push and not base_pushed:  # the merge exists only here: the branch (local and remote) is still the copy
+        dcode = 1
+        msg += f" · rama {name} conservada (el push de {base} falló)"
+    elif _autonomy(root) == "full":
+        dcode, dout = _gitc(root, "branch", "-d", name)
+        msg += f" · rama {name} borrada (era {head})" if dcode == 0 else f" · rama {name} NO borrada: {dout[-200:]}"
+    else:  # guarded: deleting a branch needs the user's go-ahead
+        dcode = 1
+        msg += f" · rama {name} conservada (modo guarded: `git branch -d {name}` con autorización)"
+    if push and dcode == 0:
+        rcode, rout = _gitc(root, "push", "origin", "--delete", name)
+        if rcode != 0 and "remote ref does not exist" not in rout:
+            msg += f" · rama remota NO borrada: {rout[-200:]}"
     taskstate.save(root, st)
     if st.get("youtrack_issue"):
         m = youtrack.push(root, st, "comment", text=f"[{st['id']}] Mergeado por agentic-dev: {msg}. Rama {name}. "
@@ -399,6 +416,14 @@ def cmd_task(a) -> int:
         else:
             st = taskstate.load(root, tid)
         print(taskstate.status_line(st) + (f" · YouTrack {st['youtrack_issue']}" if st.get("youtrack_issue") else ""))
+        if st["state"] == "DONE" and prev != "DONE":  # no future use: tear down what the task spun up
+            if _autonomy(root) == "full":
+                for line in cleanup.clean_task(root, tid):
+                    print(line)
+            elif cleanup.pending_lines(root, tid):  # guarded: deleting needs the user's go-ahead
+                print("ambientes de la tarea sin borrar (modo guarded: con autorización, "
+                      f"`agentic-dev env clean {tid}`):\n" + "\n".join(cleanup.pending_lines(root, tid)))
+            st = taskstate.load(root, tid)
         if st["state"] != prev:
             _yt_events(root, st, prev)
         _panel_refresh(root)
@@ -895,6 +920,76 @@ def cmd_costs(a) -> int:
     return 1 if rep.get("error") else 0
 
 
+def _interactive() -> bool:
+    """A human at a console. On Windows `< NUL` / DEVNULL is a character device and passes isatty(): ask the console.
+    Heuristic (a pty or `start cmd /c` also has a console): an agent can delete by other means anyway; the point is
+    that the documented commands do not delete in guarded mode without the user."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()),
+                                                          ctypes.byref(ctypes.c_ulong())))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _cleanup_allowed(root: Path) -> bool:
+    """Deleting needs full autonomy, a human at a terminal, or AGENTIC_DEV_ALLOW=cleanup (the guard asks first)."""
+    if _autonomy(root) == "full" or _interactive() or os.environ.get("AGENTIC_DEV_ALLOW") == "cleanup":
+        return True
+    print("✗ modo guarded: borrar requiere autorización del usuario (terminal interactiva o AGENTIC_DEV_ALLOW=cleanup)")
+    return False
+
+
+def cmd_env(a) -> int:
+    root = find_root()
+    if a.action == "clean" and not _cleanup_allowed(root):
+        return 1
+    try:
+        if a.action == "add":
+            cleanup.add(root, a.task, a.kind, a.ref, keep=a.keep, note=a.note or "")
+            print(f"registrado en {a.task}: {a.kind} {a.ref}" + (" (se conserva al cerrar)" if a.keep else
+                                                                  " (se borra cuando la tarea llegue a DONE)"))
+            return 0
+        if a.action == "clean":
+            lines = cleanup.clean_task(root, a.task, include_keep=a.all)
+            print("\n".join(lines) or "nada que borrar")
+            return 1 if any(x.startswith("✗") for x in lines) else 0
+        sts = [taskstate.load(root, a.task)] if a.task else []
+        for p in [] if a.task else sorted(taskstate.artifacts_dir(root).glob("TASK-*/state.json")):
+            try:
+                sts.append(json.loads(p.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as ex:
+                print(f"✗ {p.parent.name}: state.json ilegible ({ex})")
+        for st in sts:
+            for e in st.get("temp_envs", []):
+                state = ("borrado " + e["cleaned_at"]) if e.get("cleaned_at") else (
+                    "ERROR: " + e["error"] if e.get("error") else ("se conserva" if e.get("keep") else "activo"))
+                print(f"{st['id']} · {e['kind']} {e['ref']} · {state}" + (f" · {e['note']}" if e.get("note") else ""))
+        return 0
+    except (cleanup.CleanupError, taskstate.TransitionError, FileNotFoundError) as e:
+        print(f"✗ {e}")
+        return 1
+
+
+def cmd_clean(a) -> int:
+    root = find_root()
+    if a.yes and not _cleanup_allowed(root):
+        return 1
+    lines = cleanup.sweep(root if (root / ".agent").is_dir() else None, apply=a.yes)
+    if not lines:
+        print("sin basura: nada que borrar")
+        return 0
+    print("\n".join(lines))
+    if not a.yes:
+        print(f"{len(lines)} elementos. `agentic-dev clean --yes` para borrarlos.")
+    return 1 if any(x.startswith("✗") for x in lines) else 0
+
+
 def cmd_where(a) -> int:
     """Framework paths for commands/agents that must not hard-code a user's home (plugin installs)."""
     root = Path(__file__).resolve().parents[1]
@@ -1137,6 +1232,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--task", help="costo atribuido a una tarea (escribe costs.md en sus artifacts)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_costs)
+    p = sp.add_parser("env", help="ambientes temporales de una tarea (contenedores, bases, worktrees…): se borran al llegar a DONE")
+    esp = p.add_subparsers(dest="action", required=True)
+    e = esp.add_parser("add", help="registrar un ambiente que levantaste para la tarea")
+    e.add_argument("task")
+    e.add_argument("kind", choices=cleanup.KINDS)
+    e.add_argument("ref", help="nombre del contenedor/red/proyecto compose/imagen (ya creado), PID vivo o ruta "
+                                "absoluta dentro del temporal del sistema o de .agent/tmp (los volúmenes nunca se "
+                                "borran)")
+    e.add_argument("--keep", action="store_true", help="se usa después de la tarea: no borrarlo al cerrar")
+    e.add_argument("--note")
+    e = esp.add_parser("list")
+    e.add_argument("task", nargs="?")
+    e = esp.add_parser("clean", help="borrar ya los ambientes de la tarea")
+    e.add_argument("task")
+    e.add_argument("--all", action="store_true", help="incluye los marcados --keep")
+    p.set_defaults(fn=cmd_env)
+    p = sp.add_parser("clean", help="listar (y con --yes borrar) la basura: temporales, cuarentena vieja, imágenes y ramas")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_clean)
     sp.add_parser("doctor", help="verificar instalación").set_defaults(fn=cmd_doctor)
     p = sp.add_parser("where", help="ruta del framework, o de la SKILL.md de un rol (--skill orchestrator)")
     p.add_argument("--skill")

@@ -40,6 +40,10 @@ RULES: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, rx i
     ("mass-delete", r"(\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(?!(\./)?" + _SAFE_RM_TARGETS + r"(/|\s|$))\S|\brm\s+-[a-z]*f[a-z]*r|"
                     r"Remove-Item\b[^\n;|]*-Recurse(?![^\n;|]*\b" + _SAFE_RM_TARGETS + r"\b)|\brmdir\s+/s|\bdel\s+/[sq]|\brd\s+/s|"
                     r"\bshred\b|\bfind\b[^\n;&|]*-delete\b)"),
+    # heuristic (a shell can always spell it another way): the hard control is the CLI refusing without full
+    # autonomy, a console or AGENTIC_DEV_ALLOW=cleanup, and setting that variable is itself asked for here
+    ("cleanup", r"((agentic[-_]dev(\.(exe|cmd|bat))?|-m[\s\\]+agentic_dev(\.\w+)*)[\"']?[\s\\]+[\"']?(clean[\"']?\b[^\n;&|]*--y|"
+                r"env[\"']?[\s\\]+[\"']?clean\b)|AGENTIC_DEV_ALLOW\s*=\s*[\"']?cleanup)"),
     ("publish", r"\b(npm|pnpm|yarn)\s+publish\b|\btwine\s+upload\b|\bdotnet\s+nuget\s+push\b|\bcargo\s+publish\b|\bgh\s+release\s+create\b"),
     ("rotate-credentials", r"\b(gh\s+auth\s+(refresh|logout|token)|gcloud\s+auth\s+print-access-token|aws\s+iam\s+(create|delete|update)-access-key|"
                            r"firebase\s+login:ci|(rotate|revoke)[-_ ]?(key|token|secret|credential))"),

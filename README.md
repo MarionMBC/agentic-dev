@@ -340,6 +340,37 @@ las herramientas,
 `powershell.exe` fuera del sandbox (desactívalo con `[interop] enabled=false` en `/etc/wsl.conf` de la distro). Para aislar archivos, usa Docker. No verificado en
 vivo en la máquina de desarrollo: solo tiene la VM interna de Docker Desktop, que se rechaza.
 
+## Ambientes temporales (sin basura)
+
+Lo que un agente levanta para una tarea se registra al crearlo y se borra cuando la tarea llega a DONE:
+
+```bash
+agentic-dev env add TASK-012 container pg-t012            # docker rm -f
+agentic-dev env add TASK-012 compose t012                 # se baja el proyecto compose (sus volúmenes quedan)
+agentic-dev env add TASK-012 worktree C:/src/wt-t012-a    # git worktree remove
+agentic-dev env add TASK-012 dir "$TEMP/t012-fixtures"   # carpeta: solo en el temporal o .agent/tmp
+agentic-dev env add TASK-012 process 4242                 # servidor dev en background
+agentic-dev env add TASK-012 container pg-dev --keep      # compartido: no se borra al cerrar
+agentic-dev env list
+```
+
+Un `docker compose up` que recrea los contenedores se vuelve a registrar con el mismo `env add` (actualiza su
+identidad): un compose con otros contenedores no se baja, por si es uno tuyo en la misma carpeta. Un proceso se baja
+con sus hijos; nunca uno de la propia sesión (shell, agente) ni uno que ya no sea el mismo (PID reutilizado).
+
+En modo `full` se borran solos al pasar a DONE; en `guarded` se listan con el comando (`agentic-dev env clean T`)
+para correrlo con autorización. BLOCKED conserva los ambientes, porque la tarea se puede retomar. Al registrar se guarda la identidad (id docker,
+hora de arranque del proceso) y solo se borra si sigue siendo el mismo. Las carpetas solo pueden estar dentro del
+temporal del sistema o de `.agent/tmp` y no contener ningún `.git`. Nunca se borra el
+repo ni una carpeta que lo contenga, home, una raíz de unidad, `~/.agentic-dev`, un repositorio git ni un
+symlink/junction. Los volúmenes de docker tampoco: el guard prohíbe borrarlos en cualquier modo, así que quedan y el
+aviso los nombra.
+
+agentic-dev también limpia lo suyo: la carpeta temporal de `security`, las imágenes viejas del worker al construir
+una nueva, la cuarentena de más de 14 días (`quarantine_days` en `policy.json`) y, en modo `full`, la rama de la tarea
+después de `task merge`. `agentic-dev clean` lista lo que haya quedado (incluidas carpetas `tmp*` sueltas en el repo
+que git no sigue ni ignora); `agentic-dev clean --yes` lo borra.
+
 ## Seguridad del propio sistema
 
 | Categoría | Interactivo | Desatendido (`-z`) |

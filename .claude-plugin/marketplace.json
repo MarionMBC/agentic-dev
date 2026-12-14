@@ -1,0 +1,11 @@
+{
+  "name": "agentic-dev",
+  "owner": {"name": "MarionMBC"},
+  "plugins": [
+    {
+      "name": "agentic-dev",
+      "source": "./claude",
+      "description": "Pipeline agentic-dev para Claude Code: /agentic-dev, subagentes reviewer y security-reviewer, hooks de guard y autonomía (requiere el CLI agentic-dev)."
+    }
+  ]
+}

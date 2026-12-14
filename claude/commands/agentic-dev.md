@@ -30,7 +30,7 @@ Lee y sigue al pie de la letra la SKILL.md que imprime `agentic-dev where --skil
 |---|---|
 | `skill_view('agentic-<rol>')` | Read la ruta de `agentic-dev where --skill <rol>` |
 | `delegate_task` (subagente) | tool `Agent` con el goal/context de la plantilla; el rol va en el prompt, que primero lea esa SKILL.md |
-| reviewer / security manual | tool `Agent` con `subagent_type: agentic-reviewer` / `agentic-security-reviewer` (solo lectura, contexto limpio, veredicto JSON) |
+| reviewer / security manual | tool `Agent` con `subagent_type: agentic-reviewer` / `agentic-security-reviewer` (instalado como plugin: `agentic-dev:agentic-reviewer` / `agentic-dev:agentic-security-reviewer`; solo lectura, contexto limpio, veredicto JSON) |
 | trabajo pesado a Opus | `agentic-dev claude "<encargo>" --task T --label <rol>` (añade `--verdict` en roles que juzgan y `--max-budget-usd` en encargos largos), o un `Agent` con model opus |
 | terminal | Bash/PowerShell |
 | `browser_*` (navigate, click, type, console, vision) | `mcp__claude-in-chrome__*` (cargar en UN ToolSearch) o un script Playwright del repo; mirar cada PNG con Read |

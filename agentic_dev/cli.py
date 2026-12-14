@@ -820,6 +820,9 @@ def cmd_install_claude(a) -> int:
             print(e)
             return 2
     lines = claude_setup.install(check=a.check, otel=a.otel)
+    if a.mcp:
+        lines = [x for x in lines if x != "todo al día"] + claude_setup.install_mcp(
+            [n.strip() for n in a.mcp.split(",") if n.strip()], check=a.check) or ["todo al día"]
     for line in lines:
         print(line)
     return 1 if a.check and lines != ["todo al día"] else 0
@@ -1086,6 +1089,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sp.add_parser("install-claude", help="comandos /agentic-dev(-v1), subagentes reviewer y hooks en los perfiles de Claude Code")
     p.add_argument("--check", action="store_true", help="solo reportar diferencias (exit 1 si hay)")
+    p.add_argument("--mcp", metavar="playwright,context7,firebase",
+                   help="agregar servidores MCP (versiones fijadas, scope user, todos los perfiles); nunca reemplaza uno existente")
     p.add_argument("--otel", metavar="ENDPOINT|off",
                    help="exportar métricas/eventos de costo de Claude Code por OTLP http/protobuf (p. ej. "
                         "http://localhost:4318); `off` quita lo que agregó agentic-dev")

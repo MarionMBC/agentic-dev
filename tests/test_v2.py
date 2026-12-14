@@ -4,6 +4,7 @@ import datetime as dt
 import importlib.util
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -309,7 +310,16 @@ def test_autonomy_hook_uses_absolute_python(tmp_path):
 
 def test_v1_shim_ignores_cwd_package():
     for name in claude_setup.BIN_FILES:
-        assert "python -P -m agentic_dev" in (claude_setup.SRC / name).read_text(encoding="utf-8")
+        assert "python -P -m agentic_dev" in (claude_setup.PKG_ROOT / name).read_text(encoding="utf-8")
+
+
+def test_shipped_claude_files_have_no_personal_paths():
+    """The plugin (claude/) and the V1 shims run on any machine: no hard-coded home directory."""
+    files = [*claude_setup.SRC.rglob("*.md"), *claude_setup.SRC.rglob("*.py"), *claude_setup.SRC.rglob("*.json"),
+             *(claude_setup.PKG_ROOT / n for n in claude_setup.BIN_FILES)]
+    offenders = [str(f) for f in files if "results" not in f.parts and re.search(
+        r"[A-Za-z]:[\\/]Users[\\/]|/home/[a-z]|/Users/[A-Za-z]", f.read_text(encoding="utf-8", errors="replace"))]
+    assert offenders == []
 
 
 def test_merge_settings_refreshes_stale_hook_command(tmp_path):

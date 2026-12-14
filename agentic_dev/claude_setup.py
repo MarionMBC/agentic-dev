@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -212,6 +213,59 @@ def merge_otel(settings: dict, endpoint: str) -> list[str]:
     return [f"OTel → {want['OTEL_EXPORTER_OTLP_ENDPOINT']}"]
 
 
+PLUGIN_NAME = "agentic-dev"
+# MCP servers offered by `install-claude --mcp` (opt-in: each one adds tools to every session's context).
+# Versions >= 7 days old when chosen (2026-12). Firebase uses the account of `firebase login`.
+MCP_SERVERS = {
+    "playwright": ["npx", "-y", "@playwright/mcp@0.0.86"],
+    "context7": ["npx", "-y", "@upstash/context7-mcp@4.9.6"],
+    "firebase": ["npx", "-y", "firebase-tools@15.38.1", "mcp"],
+}
+
+
+def plugin_enabled(settings: dict) -> bool:
+    """The agentic-dev plugin (any marketplace) is enabled: it already brings commands, agents and hooks."""
+    return any(str(k).split("@", 1)[0] == PLUGIN_NAME and v for k, v in (settings.get("enabledPlugins") or {}).items())
+
+
+def _claude_env(profile: Path) -> dict:
+    """Env that points `claude mcp` at this profile. ~/.claude is the default (its user config is ~/.claude.json)."""
+    env = dict(os.environ)
+    if profile.resolve() == (Path.home() / ".claude").resolve():
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(profile)
+    return env
+
+
+def install_mcp(names: list[str], check: bool = False) -> list[str]:
+    """`claude mcp add --scope user` for each requested server in every profile; never replaces an existing one."""
+    unknown = [n for n in names if n not in MCP_SERVERS]
+    if unknown or not names:
+        return [f"MCP desconocido: {', '.join(unknown) or '(vacío)'} (opciones: {', '.join(MCP_SERVERS)})"]
+    claude = which("claude")
+    if not claude:
+        return ["claude no está en el PATH: no se configuraron MCP"]
+    lines = []
+    for prof in profiles():
+        env = _claude_env(prof)
+        for name in names:
+            got = subprocess.run([claude, "mcp", "get", name], capture_output=True, text=True, env=env, timeout=60)
+            if got.returncode == 0:
+                continue  # already configured (by us or by hand): never replaced
+            if check:
+                lines.append(f"{prof}: falta MCP {name}")
+                continue
+            cmd = MCP_SERVERS[name]
+            if os.name == "nt":  # npx is a .cmd shim: Claude Code needs it wrapped on native Windows
+                cmd = ["cmd", "/c", *cmd]
+            r = subprocess.run([claude, "mcp", "add", "--scope", "user", name, "--", *cmd], capture_output=True,
+                               text=True, env=env, timeout=60)
+            lines.append(f"{prof}: MCP {name} " + ("agregado" if r.returncode == 0 else
+                                                   f"FALLÓ: {(r.stderr or r.stdout).strip()[-200:]}"))
+    return lines
+
+
 def install(check: bool = False, otel: str | None = None) -> list[str]:
     lines = []
     bd = bin_dir()
@@ -219,17 +273,19 @@ def install(check: bool = False, otel: str | None = None) -> list[str]:
         if _sync(PKG_ROOT / rel, bd / Path(rel).name, check):
             lines.append(f"{bd}: {'difiere' if check else 'instalado'} {Path(rel).name}")
     for prof in profiles():
-        for src_rel, dst_rel in FILES.items():
-            if _sync(SRC / src_rel, prof / dst_rel, check):
-                lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         sp = prof / "settings.json"
         try:
             settings = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
         except json.JSONDecodeError as e:
             lines.append(f"{prof}: settings.json inválido ({e}); no se tocó")
             continue
+        via_plugin = plugin_enabled(settings)
+        if not via_plugin:  # with the plugin on, a second copy would duplicate /agentic-dev and every hook
+            for src_rel, dst_rel in FILES.items():
+                if _sync(SRC / src_rel, prof / dst_rel, check):
+                    lines.append(f"{prof}: {'difiere' if check else 'instalado'} {dst_rel}")
         try:
-            changes = merge_settings(settings, prof)
+            changes = [] if via_plugin else merge_settings(settings, prof)
         except ValueError as e:
             lines.append(f"{prof}: {e}; no se tocó")
             continue

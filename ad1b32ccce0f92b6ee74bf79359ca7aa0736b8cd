@@ -1,0 +1,3 @@
+Ledger TASK-005: rama agentic/TASK-005-costos @ 7adef0b · main antes del merge: 9e12b69
+revertir: git revert -m 1 ad1b32c · re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/6oWHncLxSN2hmBi4DguLKP

@@ -1,0 +1,3 @@
+Ledger TASK-007: rama agentic/TASK-007-isolation @ 316af05 · main antes del merge: aeaa87a
+revertir: git revert -m 1 b6f6b16 · re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/6g38K8PsL5BsVotXXiyV7E

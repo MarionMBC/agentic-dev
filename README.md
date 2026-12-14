@@ -254,6 +254,33 @@ Criterios:
 - Los Dockerfile y compose que ya tenga el proyecto no se tocan.
 - `--propose-docker` sólo escribe una propuesta en `.agent/docker/proposed/` cuando el repo no tiene ninguno.
 
+## Workers aislados (`--isolation docker|wsl`)
+
+`agentic-dev claude "<encargo>" --task T --isolation docker` corre el worker en un contenedor (también se puede
+fijar con `AGENTIC_DEV_WORKER_ISOLATION` o con `"workers": {"isolation": "docker"}` en `.agent/config.json`). La imagen
+`agentic-dev-worker:2.1.337` (`docker/worker.Dockerfile`: Node 22 con digest fijo, claude-code 2.1.337, git, python3 y
+ripgrep) se construye sola la primera vez.
+
+| El contenedor ve | El contenedor no ve |
+|---|---|
+| el repo en `/work` (lectura y escritura) | tu home, otros repos, claves SSH, credenciales de nube, tokens del entorno |
+| una copia de `.credentials.json` del perfil (o `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` por nombre) | los conectores de claude.ai (`--strict-mcp-config` vacío) |
+| el framework en solo lectura (para el guard) | los plugins sincronizados de la cuenta (van a un tmpfs) |
+
+Además: `--cap-drop ALL`, `no-new-privileges`, 4 GB, 2 CPU, 512 procesos, y `timeout` dentro del contenedor (con
+`docker kill` como respaldo). El guard corre adentro igual que en el host y bloquea, también, leer la copia de
+credenciales. La carpeta temporal con la copia se borra al terminar, y si una corrida se cae, la siguiente la limpia.
+
+Límites: el contenedor tiene red, porque necesita la API de Anthropic; usa `--network` en tu propio fork si quieres
+un proxy con lista blanca. Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que
+git no funciona ahí; usa un clon. Con `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) no se copia ningún archivo
+de credenciales.
+
+`--isolation wsl` corre `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` o `workers.wsl_distro`), con el
+login propio de esa distro (`npm i -g @anthropic-ai/claude-code` y `claude` una vez adentro). Aísla las herramientas y el
+árbol de procesos, **no** los archivos: WSL monta `C:` en `/mnt/c`. Para aislar archivos, usa Docker. No verificado en
+vivo en la máquina de desarrollo: solo tiene la VM interna de Docker Desktop, que se rechaza.
+
 ## Seguridad del propio sistema
 
 | Categoría | Interactivo | Desatendido (`-z`) |

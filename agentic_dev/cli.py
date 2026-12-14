@@ -11,8 +11,8 @@ from pathlib import Path
 from . import __version__
 import re
 
-from . import (artifacts, claude_worker, gates, knowledge, panel, quality, scaffold, security, skills_select, taskstate,
-               visual, youtrack)
+from . import (artifacts, claude_worker, gates, isolation, knowledge, panel, quality, scaffold, security, skills_select,
+               taskstate, visual, youtrack)
 from .discover import discover
 from .dockerize import plan_docker
 from .hermes_setup import doctor, install_global, set_autonomy, trust_project
@@ -566,14 +566,20 @@ def cmd_claude(a) -> int:
     prompt = a.prompt if a.prompt != "-" else sys.stdin.read()
     try:
         td = _task_dir(root, a.task) if a.task else None
+        wcfg = gates.load_config(root).get("workers", {})
+        mode = isolation.resolve_mode(a.isolation, wcfg)
         rec = claude_worker.run_worker(prompt, root, model=a.model, max_turns=a.max_turns, timeout=a.timeout,
-                                       task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd)
-    except (claude_worker.WorkerError, taskstate.TransitionError) as e:
+                                       task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd,
+                                       isolation=mode,
+                                       wsl_distro=os.environ.get("AGENTIC_DEV_WSL_DISTRO") or wcfg.get("wsl_distro"))
+    except (claude_worker.WorkerError, taskstate.TransitionError, isolation.IsolationError) as e:
         print(f"✗ {e}")
         return 1
     _panel_refresh(root)
     print(rec["result"])
-    print(f"\n— worker {rec['label']} · {rec['model']} · exit {rec['exit_code']} · {rec['seconds']}s · turnos {rec['turns']}"
+    print(f"\n— worker {rec['label']} · {rec['model']}"
+          + (f" · aislado en {rec['isolation']}" if rec.get("isolation", "none") != "none" else "")
+          + f" · exit {rec['exit_code']} · {rec['seconds']}s · turnos {rec['turns']}"
           + (f" · ${rec['cost_usd']:.2f}" if rec.get("cost_usd") else "")
           + (f" · veredicto {rec.get('verdict') or 'INVÁLIDO'}" if a.verdict else "")
           + (f"\n{rec.get('stderr')}" if rec.get("stderr") else ""))
@@ -992,6 +998,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="salida estructurada {verdict PASS|FAIL, summary, findings[]} validada por JSON Schema; "
                         "guarda verdict-<label>.json en la tarea; exit 3 = FAIL")
     p.add_argument("--max-budget-usd", type=float, help="tope de gasto del worker (claude --max-budget-usd)")
+    p.add_argument("--isolation", choices=("none", "docker", "wsl"),
+                   help="correr el worker aislado: contenedor Docker (solo ve el repo) o distro WSL2 "
+                        "(defecto: AGENTIC_DEV_WORKER_ISOLATION o workers.isolation, si no none)")
     p.set_defaults(fn=cmd_claude)
 
     sp.add_parser("claude-hook", help="(interno) hook PreToolUse de los workers Claude").set_defaults(fn=cmd_claude_hook)

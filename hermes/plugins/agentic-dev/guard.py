@@ -49,9 +49,9 @@ RULES: list[tuple[str, re.Pattern]] = [(cat, re.compile(rx, re.I)) for cat, rx i
 
 # commands that just print a secret file
 _SECRET_READ = re.compile(r"\b(cat|type|more|less|head|tail|bat|Get-Content|gc|findstr|grep|rg|sed|awk)\b[^\n;&|]*"
-                          r"(^|[\s\\/'\"])\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?\b", re.I)
+                          r"(^|[\s\\/'\"])(\.env(?!\.(example|sample|template|dist)\b)(\.[\w.-]+)?|\.credentials\.json)\b", re.I)
 _SECRET_FILE = re.compile(r"(^|[\\/])(\.env(?!\.(example|sample|template|dist)$)(\.[\w.-]+)?|id_rsa|id_ed25519|.*\.pem|.*\.p12|.*\.pfx|"
-                          r"credentials\.json|service[-_]?account.*\.json|\.npmrc|\.pypirc|auth\.json)$", re.I)
+                          r"\.?credentials\.json|service[-_]?account.*\.json|\.npmrc|\.pypirc|auth\.json)$", re.I)
 
 
 def _allowed() -> set[str]:

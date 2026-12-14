@@ -9,9 +9,9 @@
   deja (base de desarrollo compartida). `env list` y `env clean T`.
 - Los volúmenes de docker no se borran nunca (regla `docker-volume-loss` del guard, en todo modo): un compose se baja
   sin borrar sus volúmenes y el aviso los nombra, para borrarlos a mano si sobran.
-- Nunca borra lo que no reconoce. Una carpeta solo se registra si está dentro del temporal del sistema o de
-  `.agent/tmp`, sin enlaces en la ruta y sin ningún `.git` adentro (se comprueba al registrar y otra vez al borrar).
-  Un proceso o recurso docker guarda su identidad (hora de arranque, id) y no se toca si cambió (PID reciclado,
+- Nunca borra lo que no reconoce. Una carpeta solo se registra si está dentro del temporal del sistema (raíces fijas,
+  no TEMP/TMP) o de `.agent/tmp`, sin enlaces en la ruta y sin ningún repositorio adentro, ni `.git` ni bare (se comprueba al registrar y otra vez al borrar).
+  Todo ambiente guarda su identidad (hora de arranque, id docker, carpeta de trabajo del compose, id de archivo) y no se toca si cambió (PID reciclado,
   contenedor recreado con el mismo nombre). Un proceso se baja con todo su árbol. El árbol principal no es un
   worktree borrable.
 - `agentic-dev security` borra su carpeta temporal (había 1117 `agentic-sec-*` acumuladas en `%TEMP%`).

@@ -538,7 +538,7 @@ def _remove(d: Path, tries: int = 5) -> bool:
     return False
 
 
-def stale_entries(base: Path, max_age_s: int = 6 * 3600) -> list[Path]:
+def stale_entries(base: Path, max_age_s: int = 6 * 3600, at_least: bool = False) -> list[Path]:
     """Throwaway config dirs (credential copies) left by a crashed or killed run. A run writes its own deadline
     (`.deadline`): a concurrent run with a long timeout is never pruned while it may still be going."""
     if not base.is_dir():
@@ -559,6 +559,11 @@ def stale_entries(base: Path, max_age_s: int = 6 * 3600) -> list[Path]:
                 deadline = min(float((d / ".deadline").read_text(encoding="utf-8")), mtime + 48 * 3600)
             except (OSError, ValueError):
                 deadline = mtime + max_age_s
+            if at_least:  # `clean`: never younger than max_age_s, whatever the run's own deadline said
+                deadline = max(deadline, mtime + max_age_s)
+            if (d / ".keep").exists():  # a sandbox copy that could not be moved to quarantine: quarantine rules
+                from .cleanup import _policy_days
+                deadline = max(deadline, mtime + _policy_days() * 86400)
             if now > deadline:
                 out.append(d)
         except OSError:
@@ -702,11 +707,16 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
             from .cleanup import _policy_days
             alerts = [f"no se pudieron traer los cambios del sandbox ({type(e).__name__}: {e}); la copia quedó en {kept}"
                       + (f" (se borra en {_policy_days()} días: rescatarla antes)" if kept.parent == qdir else "")]
-        if alerts and alerts[0].endswith(f"la copia quedó en {work / 'tree'}"):
-            return alerts  # the move failed: the copy is still in the work dir, which then must not be removed
-        _remove(work)
         for a in alerts:
             print(f"ALERTA sandbox: {a}", file=sys.stderr)
+        if alerts and alerts[0].endswith(f"la copia quedó en {work / 'tree'}"):
+            # the move failed: the copy is still in the work dir, kept as long as a quarantine entry
+            try:
+                (work / ".keep").write_text("sandbox-tree", encoding="utf-8")
+            except OSError:
+                pass
+            return alerts
+        _remove(work)
         return alerts
 
     return Plan(argv, env, cwd, cleanup, stop)

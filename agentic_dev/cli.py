@@ -920,9 +920,24 @@ def cmd_costs(a) -> int:
     return 1 if rep.get("error") else 0
 
 
+def _interactive() -> bool:
+    """A human at a console. On Windows `< NUL` / DEVNULL is a character device and passes isatty(): ask the console."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()),
+                                                          ctypes.byref(ctypes.c_ulong())))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _cleanup_allowed(root: Path) -> bool:
     """Deleting needs full autonomy, a human at a terminal, or AGENTIC_DEV_ALLOW=cleanup (the guard asks first)."""
-    if _autonomy(root) == "full" or sys.stdin.isatty() or os.environ.get("AGENTIC_DEV_ALLOW") == "cleanup":
+    if _autonomy(root) == "full" or _interactive() or os.environ.get("AGENTIC_DEV_ALLOW") == "cleanup":
         return True
     print("✗ modo guarded: borrar requiere autorización del usuario (terminal interactiva o AGENTIC_DEV_ALLOW=cleanup)")
     return False

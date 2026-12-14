@@ -33,15 +33,49 @@ class CleanupError(Exception):
 
 
 # ------------------------------------------------------------------ safety
+def _long(path: str) -> str:
+    """Windows 8.3 short names (MARIO~1) expanded, so abspath and resolve() compare equal."""
+    if os.name != "nt":
+        return path
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetLongPathNameW(path, buf, len(buf))
+    return buf.value if 0 < n < len(buf) else path
+
+
+def _system_temp_roots() -> list[Path]:
+    """Fixed temp roots, not TEMP/TMP/TMPDIR (whoever runs the command controls those)."""
+    if os.name == "nt":
+        cands = [Path(os.path.expanduser("~")) / "AppData" / "Local" / "Temp",
+                 Path(os.environ.get("SystemRoot", "C:\\Windows")) / "Temp"]
+    else:
+        cands = [Path("/tmp"), Path("/var/tmp"), Path("/var/folders"), Path("/private/var/folders")]
+    home = Path.home().resolve()
+    out = []
+    for c in cands:
+        try:
+            r = c.resolve()
+        except OSError:
+            continue
+        if r.is_dir() and r != Path(r.anchor) and r != home and r not in home.parents:
+            out.append(r)
+    return out
+
+
 def allowed_dir_roots(root: Path) -> list[Path]:
-    return [Path(tempfile.gettempdir()).resolve(), (root / ".agent" / "tmp").resolve()]
+    return [*_system_temp_roots(), (root / ".agent" / "tmp").resolve()]
+
+
+def _is_repo_dir(d: Path, names: list[str]) -> bool:
+    low = {x.lower() for x in names}
+    return ".git" in low or ({"head", "objects", "refs"} <= low and (d / "objects").is_dir())  # bare repo
 
 
 def _has_git(r: Path) -> str | None:
     n = 0
     for dirpath, dirnames, filenames in os.walk(r, followlinks=False):
-        if any(x.lower() == ".git" for x in dirnames + filenames):
-            return f"contiene un repositorio git ({Path(dirpath) / '.git'})"
+        if _is_repo_dir(Path(dirpath), dirnames + filenames):
+            return f"contiene un repositorio git ({dirpath})"
         n += len(dirnames) + len(filenames)
         if n > _WALK_LIMIT:
             return "demasiado grande para verificar que no contenga un repositorio"
@@ -62,14 +96,14 @@ def _unsafe_dir(p: Path, root: Path) -> str | None:
         r = p.resolve()
     except OSError as e:
         return f"no se pudo resolver: {e}"
-    if os.path.normcase(str(r)) != os.path.normcase(os.path.abspath(p)):
+    if os.path.normcase(str(r)) != os.path.normcase(_long(os.path.abspath(p))):
         return "la ruta pasa por un symlink o junction"
     agent_tmp = (root / ".agent" / "tmp").resolve()
     if root.resolve() in r.parents and agent_tmp not in r.parents:
         return "es una carpeta del repo (solo se permite .agent/tmp)"
     if not any(base in r.parents for base in allowed_dir_roots(root)):
-        return (f"solo se registran carpetas dentro del temporal del sistema ({tempfile.gettempdir()}) o de "
-                ".agent/tmp del repo")
+        roots = ", ".join(str(x) for x in _system_temp_roots())
+        return f"solo se registran carpetas dentro del temporal del sistema ({roots}) o de .agent/tmp del repo"
     home, repo, state = Path.home().resolve(), root.resolve(), STATE_DIR.resolve()
     if r == Path(r.anchor) or r == home or r == state or r in home.parents:
         return "es la raíz de una unidad, el home o ~/.agentic-dev"
@@ -105,7 +139,8 @@ def validate(root: Path, kind: str, ref: str) -> None:
         if why:
             raise CleanupError(f"{ref}: {why}")
     elif kind == "process":
-        if not ref.isdigit() or int(ref) <= 1 or int(ref) in (os.getpid(), os.getppid()):
+        if not re.fullmatch(r"[0-9]{1,10}", ref) or not 1 < int(ref) <= 0xFFFFFFFF \
+                or int(ref) in (os.getpid(), os.getppid()):
             raise CleanupError("process: PID numérico (ni 0, ni 1, ni el propio)")
     elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]*", ref):
         raise CleanupError(f"{kind}: nombre docker inválido {ref!r}")
@@ -119,6 +154,12 @@ def _proc_start(pid: int) -> str | None:
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        if not 0 < pid <= 0xFFFFFFFF:
+            return None
         h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
             return None
@@ -135,24 +176,49 @@ def _proc_start(pid: int) -> str | None:
     stat = Path(f"/proc/{pid}/stat")
     if stat.parent.parent.is_dir() and Path("/proc/self").exists():
         try:
-            return stat.read_text().rsplit(")", 1)[1].split()[19]  # field 22: starttime
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+            return None if fields[0] in ("Z", "X") else fields[19]  # zombie = dead; field 22: starttime
         except (OSError, IndexError):
             return None
-    code, out = _run(["ps", "-o", "lstart=", "-p", str(pid)], 30)
+    code, out = _stdout(["ps", "-o", "lstart=", "-p", str(pid)], 30)
     return out.strip() if code == 0 and out.strip() else None
 
 
+def _stdout(args: list[str], timeout: int = 60) -> tuple[int, str]:
+    """Like _run but only stdout: a warning docker prints on stderr must never become an identity."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
 def _docker_identity(kind: str, ref: str) -> str | None:
-    """Id of the docker resource now behind `ref` (None = it does not exist)."""
+    """Id of the docker resource now behind `ref` (None = it does not exist). A compose project: its working dir and
+    its container ids (a later `up` that recreates the containers keeps the working dir)."""
     docker = which("docker")
     if not docker:
         raise CleanupError("docker no está en el PATH")
     if kind == "compose":
-        code, out = _run([docker, "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project={ref}"], 60)
-        return ",".join(sorted(out.split())) or None if code == 0 else None
+        code, out = _stdout([docker, "ps", "-a", "--no-trunc", "--filter", f"label=com.docker.compose.project={ref}",
+                             "--format", '{{.ID}} {{.Label "com.docker.compose.project.working_dir"}}'])
+        rows = [x.split(" ", 1) for x in out.splitlines() if x.strip()] if code == 0 else []
+        if not rows:
+            return None
+        wd = sorted({r[1].strip() for r in rows if len(r) > 1 and r[1].strip()})
+        return (wd[0] if len(wd) == 1 else "") + "|" + ",".join(sorted(r[0] for r in rows))
     sub = {"container": ["container", "inspect"], "network": ["network", "inspect"], "image": ["image", "inspect"]}[kind]
-    code, out = _run([docker, *sub, "-f", "{{.Id}}", ref], 60)
+    code, out = _stdout([docker, *sub, "-f", "{{.Id}}", ref])
     return out.strip() if code == 0 and out.strip() else None
+
+
+def _dir_identity(p: Path) -> str | None:
+    """Device and file id: a dir deleted and recreated at the same path (or a state.json pointing elsewhere) differs."""
+    try:
+        s = os.lstat(p)
+    except OSError:
+        return None
+    return f"{s.st_dev}:{s.st_ino}" if s.st_ino else None
 
 
 def _identity(kind: str, ref: str) -> str | None:
@@ -160,13 +226,21 @@ def _identity(kind: str, ref: str) -> str | None:
         return _proc_start(int(ref))
     if kind in ("container", "network", "image", "compose"):
         return _docker_identity(kind, ref)
-    return None
+    return _dir_identity(Path(ref))
+
+
+def _same(kind: str, now: str, then: str) -> bool:
+    if kind != "compose":
+        return now == then
+    wd_now, _, ids_now = now.partition("|")
+    wd_then, _, ids_then = then.partition("|")
+    return bool(wd_now and wd_now == wd_then) or not set(ids_now.split(",")).isdisjoint(ids_then.split(","))
 
 
 def add(root: Path, task_id: str, kind: str, ref: str, keep: bool = False, note: str = "") -> dict:
     validate(root, kind, ref)
     ident = _identity(kind, ref)
-    if kind not in ("dir", "worktree") and not ident:
+    if not ident:
         raise CleanupError(f"{kind} {ref} no existe: regístralo justo después de crearlo")
     st = taskstate.load(root, task_id)
     envs = st.setdefault("temp_envs", [])
@@ -210,45 +284,51 @@ def teardown(root: Path, kind: str, ref: str, identity: str | None = None) -> st
             validate(root, kind, ref)
         except CleanupError as ex:
             return str(ex)
-        if not identity:
-            return "sin identidad registrada: no se puede comprobar que sea el mismo (borrarlo a mano)"
+    if not identity:
+        return "sin identidad registrada: no se puede comprobar que sea el mismo (borrarlo a mano)"
+    if kind in ("dir", "worktree") and not Path(ref).exists() and not is_link_like(Path(ref)):
+        if kind == "worktree":
+            _run([which("git") or "git", "-C", str(root), "worktree", "prune"])
+        return None  # already gone
+    try:
+        now = _identity(kind, ref)
+    except CleanupError as ex:
+        return str(ex)
+    if now is None:
+        return None  # already gone
+    if not _same(kind, now, identity):
+        return "ya es otro recurso con el mismo nombre/ruta/PID (recreado o ajeno): no se toca"
     if kind == "dir":
-        p = Path(ref)
-        if not p.exists() and not is_link_like(p):
-            return None
-        why = _unsafe_dir(p, root)
+        why = _unsafe_dir(Path(ref), root)
         if why:
             return why
-        return None if _remove_dir(p) else "no se pudo borrar"
+        return None if _remove_dir(Path(ref)) else "no se pudo borrar"
     if kind == "worktree":
-        if not Path(ref).exists():
-            _run([which("git") or "git", "-C", str(root), "worktree", "prune"])
-            return None
         if not _is_worktree_of(root, Path(ref)):
             return "ya no es un worktree secundario de este repo"
         code, out = _run([which("git") or "git", "-C", str(root), "worktree", "remove", "--force", ref])
         return None if code == 0 else out[-300:]
-    now = _identity(kind, ref)
-    if now is None:
-        return None  # already gone
-    if kind == "compose" and set(now.split(",")).isdisjoint(identity.split(",")):
-        return "el proyecto compose ya no tiene los contenedores registrados (recreado o ajeno): no se baja"
-    if kind != "compose" and now != identity:
-        return "ya es otro recurso con el mismo nombre/PID: no se toca"
     if kind == "process":  # the whole tree: `npm run dev` leaves its node child otherwise
+        pid = int(ref)
         if os.name == "nt":
             code, out = _run(["taskkill", "/T", "/F", "/PID", ref], 60)
-            return None if code == 0 or _gone(out) or code == 128 else out[-300:]
-        try:
-            if os.getpgid(int(ref)) == int(ref) and int(ref) != os.getpgid(0):
-                os.killpg(int(ref), signal.SIGTERM)
+            if not (code == 0 or _gone(out) or code == 128):
+                return out[-300:]
+        else:
+            try:
+                if os.getpgid(pid) == pid and pid != os.getpgid(0):
+                    os.killpg(pid, signal.SIGTERM)
+                else:
+                    os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
                 return None
-            os.kill(int(ref), signal.SIGTERM)
-        except ProcessLookupError:
-            return None
-        except OSError as e:
-            return None if getattr(e, "winerror", None) == 87 else str(e)  # 87: no such process on Windows
-        return None
+            except OSError as e:
+                return str(e)
+        for _ in range(25):  # confirm it is gone, not just signalled
+            if _proc_start(pid) != identity:
+                return None
+            time.sleep(0.2)
+        return "recibió la señal pero sigue vivo"
     docker = which("docker")
     if not docker:
         return "docker no está en el PATH"
@@ -298,8 +378,8 @@ def clean_task(root: Path, task_id: str, include_keep: bool = False) -> list[str
 # ------------------------------------------------------------------ agentic-dev's own leftovers
 def _policy_days() -> int:
     try:
-        return int(json.loads((STATE_DIR / "policy.json").read_text(encoding="utf-8")).get("quarantine_days",
-                                                                                         QUARANTINE_DAYS))
+        return max(1, int(json.loads((STATE_DIR / "policy.json").read_text(encoding="utf-8")).get(
+            "quarantine_days", QUARANTINE_DAYS)))  # 0 would delete a concurrent run's fresh quarantine
     except (OSError, ValueError, TypeError, AttributeError):
         return QUARANTINE_DAYS
 
@@ -433,7 +513,7 @@ def sweep(root: Path | None, apply: bool) -> list[str]:
         lost = " (con trabajo de un worker que no se pudo traer: sandbox-tree)" if (d / "sandbox-tree").exists() else ""
         act(f"cuarentena vencida {d}{lost}", lambda d=d: _remove(d, tries=1))
     from .isolation import remove_entry, stale_entries
-    for d in stale_entries(STATE_DIR / "isolation", 24 * 3600):
+    for d in stale_entries(STATE_DIR / "isolation", 24 * 3600, at_least=True):
         act(f"carpeta huérfana de un worker aislado {d}", lambda d=d: remove_entry(d))
     docker = which("docker")
     for img in old_worker_images():
@@ -442,9 +522,14 @@ def sweep(root: Path | None, apply: bool) -> list[str]:
         git = which("git") or "git"
         for b in merged_task_branches(root):
             act(f"rama mergeada {b}", lambda b=b: _run([git, "-C", str(root), "branch", "-d", b])[0] == 0)
+        pending: dict[str, list[dict]] = {}
         for tid, e in pending_task_envs(root):
-            act(f"{tid}: {e['kind']} {e['ref']}", lambda tid=tid: not any(
-                x.startswith("✗") for x in clean_task(root, tid)))
+            pending.setdefault(tid, []).append(e)
+        for tid, envs in pending.items():  # one teardown per task, its own lines
+            if apply:
+                lines += [f"{x[:2]}{tid}: {x[2:]}" for x in clean_task(root, tid)]
+            else:
+                lines += [f"· {tid}: {e['kind']} {e['ref']}" for e in envs]
         for d in stray_tmp_dirs(root):
             act(f"carpeta temporal suelta en el repo {d.name}", lambda d=d: _remove(d, tries=1))
     return lines

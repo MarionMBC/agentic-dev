@@ -46,6 +46,9 @@ cumplirlo, arréglalo con tests; lo que de verdad quede fuera, entrégalo como l
 para que el orquestador lo asigne. YouTrack, ramas, merges y deploys los gestiona el orquestador salvo que el encargo diga lo contrario.
 Prohibido siempre (el hook lo bloquea): borrar una base de datos completa, borrar un repositorio, force-push a
 main/master/dev_qa/develop/staging/QA, imprimir secretos (.env, keys), modificar el guard o la politica de agentic-dev. No reintentes con variantes si algo queda bloqueado.
+No dejes basura: todo ambiente que levantes (contenedor, proyecto compose, servidor en background, worktree, carpeta de
+datos) se registra al crearlo con `agentic-dev env add <TASK> <tipo> <ref>` (se borra solo al cerrar la tarea); scripts,
+sondas y archivos de un solo uso van en un directorio temporal, nunca en el repo, y se borran al terminar.
 Trabaja con evidencia: corre los tests/linters que correspondan y reporta su salida real.
 Respuesta final: RESULTADO (hecho/parcial/fallido) · archivos tocados · evidencia (comandos + resultado) · decisiones tomadas · riesgos."""
 

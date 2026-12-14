@@ -137,13 +137,13 @@ def test_worktree_env(repo, tmp_path):
 
 class FakeDocker:
     def __init__(self):
-        self.ids = {"container:pg-t008": "c1", "compose:t008": "a1\nb1", "network:net-t008": "n1"}
+        self.ids = {"container:pg-t008": "c1", "compose:t008": "a1 /w/t008\nb1 /w/t008", "network:net-t008": "n1"}
         self.calls = []
 
     def __call__(self, args, timeout=300):
         self.calls.append(args)
         if args[1] == "ps":
-            v = self.ids.get("compose:" + args[-1].rsplit("=", 1)[1])
+            v = self.ids.get("compose:" + next(x for x in args if x.startswith("label=")).rsplit("=", 1)[1])
             return (0, v or "")
         if args[2:3] == ["inspect"]:
             v = self.ids.get(f"{args[1]}:{args[-1]}")
@@ -156,6 +156,7 @@ def test_docker_env_uses_the_right_command(repo, monkeypatch):
     fake = FakeDocker()
     monkeypatch.setattr(cleanup, "which", lambda n: n)
     monkeypatch.setattr(cleanup, "_run", fake)
+    monkeypatch.setattr(cleanup, "_stdout", fake)
     cleanup.add(repo, tid, "container", "pg-t008")
     cleanup.add(repo, tid, "compose", "t008")
     assert all(x.startswith("✓") for x in cleanup.clean_task(repo, tid))
@@ -173,10 +174,11 @@ def test_docker_env_that_changed_is_not_touched(repo, monkeypatch):
     fake = FakeDocker()
     monkeypatch.setattr(cleanup, "which", lambda n: n)
     monkeypatch.setattr(cleanup, "_run", fake)
+    monkeypatch.setattr(cleanup, "_stdout", fake)
     cleanup.add(repo, tid, "container", "pg-t008")
     cleanup.add(repo, tid, "compose", "t008")
     cleanup.add(repo, tid, "network", "net-t008")
-    fake.ids.update({"container:pg-t008": "c2", "compose:t008": "z9"})  # same names, other resources now
+    fake.ids.update({"container:pg-t008": "c2", "compose:t008": "z9 /otro/proyecto"})  # same names, other resources
     del fake.ids["network:net-t008"]  # gone: counts as removed
     lines = cleanup.clean_task(repo, tid)
     assert [x[0] for x in lines] == ["✗", "✗", "✓"]
@@ -272,8 +274,11 @@ def test_quarantine_retention(repo, monkeypatch):
     t = time.time() - 15 * 86400
     os.utime(old, (t, t))
     assert cleanup.prune_quarantine() == 1 and not old.exists() and new.exists()
-    (cleanup.STATE_DIR / "policy.json").write_text(json.dumps({"quarantine_days": 0}))
+    (cleanup.STATE_DIR / "policy.json").write_text(json.dumps({"quarantine_days": 0}))  # floored to 1 day
     t = time.time() - 10
+    os.utime(new, (t, t))
+    assert cleanup.prune_quarantine() == 0 and new.exists()
+    t = time.time() - 2 * 86400
     os.utime(new, (t, t))
     assert cleanup.prune_quarantine() == 1
 
@@ -371,7 +376,8 @@ def test_guard_asks_before_cleanup_commands():
     rx = dict(g.RULES)["cleanup"]
     for cmd in ("agentic-dev clean --yes", "agentic-dev clean --y", "python -m agentic_dev clean --yes",
                 "agentic-dev.exe clean --yes", '"agentic-dev" clean --yes', "uv run agentic-dev env clean TASK-1",
-                "python -m agentic_dev env clean T"):
+                "python -m agentic_dev env clean T", "python -m agentic_dev.cli clean --yes",
+                "agentic-dev 'clean' --yes", "agentic-dev \\\n clean --yes", "AGENTIC_DEV_ALLOW=cleanup agentic-dev x"):
         assert rx.search(cmd), cmd
     assert not rx.search("agentic-dev clean") and not rx.search("agentic-dev env list")
 
@@ -456,3 +462,80 @@ def test_process_tree_is_killed(repo):
     finally:
         p.kill()
         subprocess.run(["taskkill", "/F", "/PID", str(child)], capture_output=True)
+
+
+def test_compose_recreated_by_a_later_up_is_still_the_same_project(repo, monkeypatch):
+    tid = _task(repo)
+    fake = FakeDocker()
+    monkeypatch.setattr(cleanup, "which", lambda n: n)
+    monkeypatch.setattr(cleanup, "_run", fake)
+    monkeypatch.setattr(cleanup, "_stdout", fake)
+    cleanup.add(repo, tid, "compose", "t008")
+    fake.ids["compose:t008"] = "x7 /w/t008\ny8 /w/t008"  # `up` recreated every container, same working dir
+    assert cleanup.clean_task(repo, tid)[0].startswith("✓")
+    assert ["docker", "compose", "-p", "t008", "down", "--remove-orphans"] in fake.calls
+
+
+def test_docker_identity_ignores_stderr_warnings(monkeypatch):
+    monkeypatch.setattr(cleanup, "which", lambda n: n)
+
+    class R:
+        returncode, stdout, stderr = 0, "sha256:abc\n", "WARNING: something"
+    monkeypatch.setattr(cleanup.subprocess, "run", lambda *a, **k: R())
+    assert cleanup._docker_identity("container", "x") == "sha256:abc"
+
+
+def test_dir_recreated_at_the_same_path_is_not_removed(repo, tmp_path):
+    tid = _task(repo)
+    d = tmp_path / "again"
+    d.mkdir()
+    (tmp_path / "holder").mkdir()  # keeps the old file id from being reused at once
+    cleanup.add(repo, tid, "dir", str(d))
+    st = taskstate.load(repo, tid)
+    st["temp_envs"][0]["identity"] = "0:12345"  # what a different dir at this path would look like
+    taskstate.save(repo, st)
+    lines = cleanup.clean_task(repo, tid)
+    assert lines[0].startswith("✗") and d.exists()
+
+
+def test_bare_repo_and_temp_override_are_refused(repo, tmp_path, monkeypatch):
+    tid = _task(repo)
+    bare = tmp_path / "bare.git-copy"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with pytest.raises(cleanup.CleanupError):
+        cleanup.add(repo, tid, "dir", str(bare))
+    target = Path.home() / ".agentic-dev-test-not-temp"
+    monkeypatch.setenv("TEMP", str(Path.home()))
+    monkeypatch.setenv("TMP", str(Path.home()))
+    monkeypatch.setenv("TMPDIR", str(Path.home()))
+    cleanup.tempfile.tempdir = None
+    try:
+        assert str(Path.home()) not in [str(x) for x in cleanup._system_temp_roots()]
+        assert cleanup._unsafe_dir(target, repo)
+    finally:
+        cleanup.tempfile.tempdir = None
+
+
+@pytest.mark.parametrize("pid", ["²", "99999999999", "4294967296"])
+def test_odd_pids_are_refused(repo, pid):
+    with pytest.raises(cleanup.CleanupError):
+        cleanup.add(repo, _task(repo), "process", pid)
+    assert cleanup._proc_start(2 ** 40) is None
+
+
+def test_interactive_needs_a_real_console(monkeypatch):
+    monkeypatch.setattr(cli.sys, "stdin", None)
+    assert cli._interactive() is False
+
+
+def test_isolation_orphan_needs_a_day_even_past_its_deadline(tmp_path):
+    from agentic_dev import isolation
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / ".deadline").write_text(str(time.time() - 60))
+    assert isolation.stale_entries(tmp_path) == [d]
+    assert isolation.stale_entries(tmp_path, 24 * 3600, at_least=True) == []
+    (d / ".keep").write_text("sandbox-tree")
+    t = time.time() - 2 * 86400
+    os.utime(d, (t, t))
+    assert isolation.stale_entries(tmp_path) == []  # a rescued sandbox copy lives as long as a quarantine entry

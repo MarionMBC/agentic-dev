@@ -37,6 +37,14 @@ Estados IMPLEMENT y FIX.
 ```
 6. Devuelve lista de archivos modificados.
 
+## No dejar basura
+- Todo ambiente que levantes para la tarea se registra **al crearlo**:
+  `agentic-dev env add <TASK> container|network|compose|image|worktree|dir|process <ref>` (base de datos en docker,
+  `docker compose up -p <proyecto>`, servidor dev en background por PID, worktree, carpeta de datos de prueba dentro
+  del temporal del sistema o de `.agent/tmp`). Se borra solo cuando la tarea llega a DONE; `--keep` si otra tarea lo
+  va a reutilizar. Los volúmenes de docker nunca se borran.
+- Scripts, sondas y archivos de un solo uso: en un directorio temporal, nunca en el repo; bórralos al terminar.
+
 ## Pitfalls
 - "Arreglar" el síntoma en el lugar equivocado (p. ej. try/except que traga el error).
 - Dejar código muerto, console.log/print de debug, TODOs sin tarea.

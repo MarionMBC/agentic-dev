@@ -58,7 +58,8 @@ def _inline_plain(text: str, img_src) -> str:
         return f'<figure><img alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
 
     t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
-    t = re.sub(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    # \0 excluded: an image placeholder inside a link would put a <figure> (and its quotes) into href="…"
+    t = re.sub(r"(?<!!)\[([^\]\0]+)\]\((https?://[^)\s\0]+)\)", r'<a href="\2">\1</a>', t)
     t = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)
@@ -88,7 +89,7 @@ def md_to_html(md: str, img_src=lambda s: None) -> str:
             out.append("<pre><code>" + html.escape("\n".join(buf)) + "</code></pre>")
             i = j + 1
             continue
-        m = re.match(r"^(#{1,4})\s+(.*)", s)
+        m = re.match(r"^(#{1,6})\s+(.*)", s)
         if m:
             flush()
             n = len(m.group(1))

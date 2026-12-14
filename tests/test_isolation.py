@@ -694,7 +694,8 @@ def test_report_link_inside_image_alt_cannot_inject_attributes(tmp_path):
     (task / "screenshots").mkdir(parents=True)
     (task / "screenshots" / "a.png").write_bytes(b"\x89PNG")
     (task / "report.md").write_text("![[a](screenshots/a.png)](https://x/src/onerror=onerror=alert;throw/1///)\n\n"
-                                    "![ok](screenshots/a.png)\n\n![unc](\\\\server\\share\\a.png)\n", encoding="utf-8")
+                                    "![ok](screenshots/a.png)\n\n![unc](\\\\server\\share\\a.png)\n\n"
+                                    "[x](https://a![ onmouseover=alert(1) autofocus ](screenshots/a.png))\n", encoding="utf-8")
     page = htmlreport.build_html(task, "t")[0].read_text(encoding="utf-8")
     from html.parser import HTMLParser
 
@@ -707,7 +708,7 @@ def test_report_link_inside_image_alt_cannot_inject_attributes(tmp_path):
     p.attrs = []
     p.feed(page)
     imgs = [a for tag, a in p.attrs if tag == "img"]
-    assert len(imgs) == 2 and all(a <= {"alt", "src", "loading"} for a in imgs)  # no onerror, no stray attributes
+    assert len(imgs) == 3 and all(a <= {"alt", "src", "loading"} for a in imgs)  # no onerror, no stray attributes
     assert all(a <= {"href"} for tag, a in p.attrs if tag == "a")
     assert "[imagen omitida: \\\\server" in page
 
@@ -718,6 +719,7 @@ def test_report_link_inside_image_alt_cannot_inject_attributes(tmp_path):
     ('[http]\n\textraheader = AUTHORIZATION: basic x\n', True),
     ('[remote "o"]\n\turl = https://u:p@host/r.git\n', True),
     ('[remote "o"]\n\turl = https://ghp_abc123@github.com/a/b.git\n', True),
+    ('[remote "o"]\n\turl = https://a_very_long_bitbucket_username@bitbucket.org/a/b.git\n', False),
 ])
 def test_git_config_credentials_detection(tmp_path, cfg, bad):
     (tmp_path / "config").write_text(cfg, encoding="utf-8")
@@ -762,3 +764,8 @@ def test_report_links_cannot_inject_attributes():
     from agentic_dev import htmlreport
     out = htmlreport._inline_plain('[x](https://a"onmouseover="alert(1))', lambda s: s)
     assert 'onmouseover="' not in out and "&quot;" in out
+
+
+def test_report_sections_demoted_even_when_indented(tmp_path):
+    from agentic_dev.artifacts import _demote
+    assert _demote("   ## Quality gates\n```\n## kept\n```\n#### x") == "### Quality gates\n```\n## kept\n```\n##### x"

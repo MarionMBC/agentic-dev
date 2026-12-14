@@ -12,8 +12,14 @@
 - **wsl**: `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` / `workers.wsl_distro`), con los tokens
   reenviados por `WSLENV`. La distro se valida y se rechaza `docker-desktop`. Aísla las herramientas y los procesos,
   no los archivos.
-- El guard corre dentro del sandbox. Verificado en vivo: bloquea leer la copia de credenciales.
-- Guard: `.credentials.json` de Claude cuenta como secreto, tanto con Read como con cat/head.
+- El guard corre dentro del sandbox con la misma configuración que en el host: las variables `AGENTIC_DEV_*` del guard
+  se pasan por nombre (o por `WSLENV`). Verificado en vivo: bloquea leer la copia de credenciales.
+- Si un token se renueva adentro, las credenciales vuelven al host, así no se pierde el refresh token rotado.
+- WSL exige `python3` >= 3.11 en la distro (sin él el guard no correría).
+- El tag de la imagen incluye un hash del Dockerfile.
+- Guard: `.credentials.json` de Claude cuenta como secreto, ya sea con Read, con Grep/Glob sobre la carpeta de config,
+  con globs `.cred*` o con cat, base64, jq o python.
+- `security-ai` respeta `workers.isolation`, y una `.agent/config.json` inválida da un error claro en vez de un traceback.
 - `workers.jsonl` y la salida de `agentic-dev claude` dicen en qué aislamiento corrió el worker.
 
 ## 2.3.0 — 2026-12-13

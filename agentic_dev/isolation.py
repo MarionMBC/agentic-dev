@@ -10,9 +10,11 @@ Both wrap claude in coreutils `timeout`, so a hung worker dies inside the sandbo
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -26,11 +28,25 @@ from .util import which
 PKG_ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = Path.home() / ".agentic-dev"
 CLAUDE_CODE_PIN = "2.1.337"
-WORKER_IMAGE = f"agentic-dev-worker:{CLAUDE_CODE_PIN}"
 DOCKERFILE = PKG_ROOT / "docker" / "worker.Dockerfile"
+
+
+def _image_tag() -> str:
+    """Pin + Dockerfile hash: editing the Dockerfile builds a new image instead of reusing a stale one."""
+    try:
+        h = hashlib.sha256(DOCKERFILE.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:8]
+    except OSError:
+        h = "nofile"
+    return f"agentic-dev-worker:{CLAUDE_CODE_PIN}-{h}"
+
+
+WORKER_IMAGE = _image_tag()
 TOKEN_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 MODES = ("none", "docker", "wsl")
 CONTAINER_CFG = "/home/node/.claude"
+# read by the guard hook: the sandboxed guard must block exactly what the host guard blocks
+GUARD_VARS = ("AGENTIC_DEV_RUNNER", "AGENTIC_DEV_RUNNER_DENY_HOSTS", "AGENTIC_DEV_ALLOW",
+              "AGENTIC_DEV_PROTECTED_BRANCHES", "AGENTIC_DEV_GUARD")
 
 
 class IsolationError(Exception):
@@ -59,7 +75,7 @@ def hook_settings(python_path: str) -> dict:
     """Guard hook for a worker running where the framework is mounted at `python_path` (same rules as on the host)."""
     from .claude_worker import _settings_file
     settings = json.loads(_settings_file().read_text(encoding="utf-8"))
-    cmd = f"PYTHONPATH='{python_path}' python3 -m agentic_dev claude-hook"
+    cmd = f"PYTHONPATH={shlex.quote(python_path)} python3 -m agentic_dev claude-hook"
     for group in settings["hooks"]["PreToolUse"]:
         for h in group["hooks"]:
             h["command"] = cmd
@@ -80,6 +96,44 @@ def _passed_tokens(environ: dict) -> list[str]:
     return [k for k in TOKEN_VARS if environ.get(k)]
 
 
+def _passed_guard_vars(environ: dict) -> list[str]:
+    return [k for k in GUARD_VARS if environ.get(k)]
+
+
+def _expires_at(f: Path) -> int:
+    try:
+        return int(json.loads(f.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def _return_refreshed(copy: Path, host: Path) -> bool:
+    """A token refresh inside the sandbox may rotate the refresh token, invalidating the host's: hand the newer
+    credentials back (atomic replace) before the copy is deleted."""
+    if not copy.is_file() or _expires_at(copy) <= _expires_at(host):
+        return False
+    tmp = host.with_name(host.name + ".agentic-tmp")
+    shutil.copy2(copy, tmp)
+    tmp.replace(host)
+    return True
+
+
+def _git_identity(cwd: Path) -> list[str]:
+    """Commits inside the sandbox carry the host repo's identity (the container has no git config)."""
+    out = []
+    for key, names in (("user.name", ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME")),
+                       ("user.email", ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"))):
+        try:
+            v = subprocess.run(["git", "config", key], cwd=str(cwd), capture_output=True, text=True,
+                               timeout=20).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            v = ""
+        if v:
+            for n in names:
+                out += ["-e", f"{n}={v}"]
+    return out
+
+
 def _remove(d: Path, tries: int = 5) -> bool:
     """Docker Desktop releases a bind mount's handles a moment after the container exits: retry, then give up
     (the next run prunes it)."""
@@ -93,12 +147,20 @@ def _remove(d: Path, tries: int = 5) -> bool:
 
 
 def _prune_stale(base: Path, max_age_s: int = 6 * 3600) -> None:
-    """Throwaway config dirs (credential copies) left by a crashed or killed run."""
+    """Throwaway config dirs (credential copies) left by a crashed or killed run. A run writes its own deadline
+    (`.deadline`): a concurrent run with a long timeout is never pruned while it may still be going."""
     if not base.is_dir():
         return
+    now = time.time()
     for d in base.iterdir():
         try:
-            if d.is_dir() and time.time() - d.stat().st_mtime > max_age_s:
+            if not d.is_dir():
+                continue
+            try:
+                deadline = float((d / ".deadline").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                deadline = d.stat().st_mtime + max_age_s
+            if now > deadline:
                 _remove(d, tries=1)
         except OSError:
             pass
@@ -131,23 +193,27 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     _prune_stale(STATE_DIR / "isolation")
     cfg = STATE_DIR / "isolation" / run_id
     cfg.mkdir(parents=True)
-    if not tokens:
-        shutil.copy2(cred, cfg / ".credentials.json")  # a copy: a refresh inside the container never touches the host
+    (cfg / ".deadline").write_text(str(time.time() + timeout + 900), encoding="utf-8")
+    if not tokens:  # a copy; a refreshed (rotated) token is handed back to the host by cleanup()
+        shutil.copy2(cred, cfg / ".credentials.json")
     (cfg / "worker-settings.json").write_text(json.dumps(hook_settings("/opt/agentic-dev"), indent=2), encoding="utf-8")
     name = f"agentic-worker-{run_id}"
+    uid, gid = (os.getuid(), os.getgid()) if os.name != "nt" else (1000, 1000)
     argv = [docker, "run", "--rm", "-i", "--name", name, "--init",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512",
             "--memory", "4g", "--cpus", "2",
             "-v", f"{cwd}:/work", "-w", "/work",
             "-v", f"{cfg}:{CONTAINER_CFG}",
             # account-synced plugins land in RAM, never on the host (and never in the credentials dir we delete)
-            "--tmpfs", f"{CONTAINER_CFG}/plugins:uid=1000,gid=1000,mode=0700",
+            "--tmpfs", f"{CONTAINER_CFG}/plugins:uid={uid},gid={gid},mode=0700",
             "-v", f"{PKG_ROOT}:/opt/agentic-dev:ro",
             "-e", f"CLAUDE_CONFIG_DIR={CONTAINER_CFG}", "-e", "AGENTIC_DEV_AUTONOMY=full",
+            "-e", f"AGENTIC_DEV_CLAUDE_CONFIG_DIR={CONTAINER_CFG}",
             "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=/work"]
     if os.name != "nt":  # bind mounts keep host ownership: run as the caller, with a writable HOME
-        argv += ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
-    for k in tokens:
+        argv += ["--user", f"{uid}:{gid}", "-e", "HOME=/tmp"]
+    argv += _git_identity(cwd)
+    for k in (*tokens, *_passed_guard_vars(environ)):
         argv += ["-e", k]  # by name: the value comes from this process's env, never from argv
     # --strict-mcp-config + empty config: no claude.ai connectors (mail, drive…) inside the sandbox
     argv += [WORKER_IMAGE, "timeout", "-k", "30", str(timeout), "claude", *claude_args,
@@ -156,7 +222,11 @@ def docker_plan(claude_args: list[str], cwd: Path, profile: Path, timeout: int, 
     env = {k: v for k, v in environ.items() if k not in TOKEN_VARS or k in tokens}
 
     def cleanup() -> None:
-        _remove(cfg)
+        try:
+            if not tokens:
+                _return_refreshed(cfg / ".credentials.json", cred)
+        finally:
+            _remove(cfg)
 
     def on_timeout() -> None:
         subprocess.run([docker, "kill", name], capture_output=True, timeout=60)
@@ -185,15 +255,28 @@ def wsl_plan(claude_args: list[str], cwd: Path, timeout: int, distro: str | None
     if distro.lower().startswith("docker-desktop"):
         raise IsolationError(f"{distro} es la VM interna de Docker Desktop, no una distro de trabajo")
     have = wsl_distros()
-    if distro not in have:
+    match = next((d for d in have if d.lower() == distro.lower()), None)  # WSL names are case-insensitive
+    if not match:
         raise IsolationError(f"distro WSL {distro!r} no instalada (hay: {', '.join(have) or 'ninguna'}); "
                              "p. ej. `wsl --install -d Ubuntu-24.04` y `npm i -g @anthropic-ai/claude-code` + login adentro")
+    distro = match
+    # the guard hook runs `python3 -m agentic_dev` inside the distro: without a 3.11+ python3 it would exit 127,
+    # a non-blocking hook error, and the worker would run unguarded
+    try:
+        ok = subprocess.run([wsl, "-d", distro, "--exec", "python3", "-c",
+                             "import sys; sys.exit(sys.version_info < (3, 11))"], capture_output=True,
+                            timeout=120).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if not ok:
+        raise IsolationError(f"la distro {distro} no tiene python3 >= 3.11 (lo necesita el guard): "
+                             f"`wsl -d {distro} -- sudo apt install -y python3`")
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     settings = STATE_DIR / "claude-worker-settings-wsl.json"
     settings.write_text(json.dumps(hook_settings(wsl_path(PKG_ROOT)), indent=2), encoding="utf-8")
-    tokens = _passed_tokens(environ)
+    tokens = [*_passed_tokens(environ), *_passed_guard_vars(environ)]
     env = dict(environ)
-    if tokens:  # WSLENV forwards only the named vars into the distro
+    if tokens:  # WSLENV forwards only the named vars into the distro (tokens and the guard's settings)
         env["WSLENV"] = ":".join([*filter(None, (environ.get("WSLENV") or "").split(":")), *tokens])
     env.pop("CLAUDE_CONFIG_DIR", None)  # the distro uses its own ~/.claude login
     argv = [wsl, "-d", distro, "--cd", str(cwd), "--exec", "env", "AGENTIC_DEV_AUTONOMY=full",

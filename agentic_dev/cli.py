@@ -545,12 +545,29 @@ def _security_review_prompt(base: str) -> str:
             f"y `git diff` (sin commitear). Solo lectura: no modifiques archivos.\n\n{body.strip()}")
 
 
+def _worker_isolation(root: Path, flag: str | None = None) -> tuple[str, str | None]:
+    """(mode, wsl distro) for a headless worker: flag > env > .agent/config.json `workers`."""
+    try:
+        wcfg = gates.load_config(root).get("workers") or {}
+    except (json.JSONDecodeError, AttributeError, OSError) as e:
+        raise isolation.IsolationError(f".agent/config.json inválido: {e}") from e
+    if not isinstance(wcfg, dict):
+        raise isolation.IsolationError(".agent/config.json: `workers` debe ser un objeto")
+    return (isolation.resolve_mode(flag, wcfg),
+            os.environ.get("AGENTIC_DEV_WSL_DISTRO") or wcfg.get("wsl_distro"))
+
+
 def cmd_security_ai(root: Path, a) -> int:
     st = taskstate.load(root, a.task) if a.task else {}
     base = st.get("branch_base") or st.get("git_base") or _integration_branch(root)
     td = _task_dir(root, a.task)
-    rec = claude_worker.run_worker(_security_review_prompt(base), root, model=a.model or "opus", task_dir=td,
-                                   label="security-review", timeout=2400)
+    try:
+        mode, distro = _worker_isolation(root)
+        rec = claude_worker.run_worker(_security_review_prompt(base), root, model=a.model or "opus", task_dir=td,
+                                       label="security-review", timeout=2400, isolation=mode, wsl_distro=distro)
+    except (claude_worker.WorkerError, isolation.IsolationError) as e:
+        print(f"✗ {e}")
+        return 1
     dst = td or root / ".agent" / "reports"
     dst.mkdir(parents=True, exist_ok=True)
     f = dst / ("security-ai.md" if td else "security-ai-latest.md")
@@ -566,12 +583,10 @@ def cmd_claude(a) -> int:
     prompt = a.prompt if a.prompt != "-" else sys.stdin.read()
     try:
         td = _task_dir(root, a.task) if a.task else None
-        wcfg = gates.load_config(root).get("workers", {})
-        mode = isolation.resolve_mode(a.isolation, wcfg)
+        mode, distro = _worker_isolation(root, a.isolation)
         rec = claude_worker.run_worker(prompt, root, model=a.model, max_turns=a.max_turns, timeout=a.timeout,
                                        task_dir=td, label=a.label, verdict=a.verdict, max_budget_usd=a.max_budget_usd,
-                                       isolation=mode,
-                                       wsl_distro=os.environ.get("AGENTIC_DEV_WSL_DISTRO") or wcfg.get("wsl_distro"))
+                                       isolation=mode, wsl_distro=distro)
     except (claude_worker.WorkerError, taskstate.TransitionError, isolation.IsolationError) as e:
         print(f"✗ {e}")
         return 1

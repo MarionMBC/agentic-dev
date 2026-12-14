@@ -86,8 +86,15 @@ def hook_main(stdin_text: str) -> int:
             hit = guard.classify("terminal", {"command": inp.get("command", "")})
             if hit and hit[0] == "read-secrets":
                 deny = hit
-    elif tool in ("Read", "Grep"):
-        hit = guard.classify("read_file", {"path": inp.get("file_path") or inp.get("path") or ""})
+    elif tool in ("Read", "Grep", "Glob"):
+        path = str(inp.get("file_path") or inp.get("path") or "")
+        hit = guard.classify("read_file", {"path": path})
+        if not hit and tool != "Read":
+            # a search rooted at a Claude config dir, or filtered to a secret file name, reads the secret
+            filt = str((inp.get("pattern") if tool == "Glob" else inp.get("glob")) or "")
+            if _is_config_dir(path) or (filt and guard.classify("read_file", {"path": filt.split("/")[-1]})) \
+                    or re.search(r"\.cred", filt, re.I):
+                hit = ("read-secrets", path or filt)
         if hit:
             deny = hit
     elif tool.startswith("mcp__"):
@@ -101,6 +108,17 @@ def hook_main(stdin_text: str) -> int:
             pass
         return 2  # block even if the message could not be written
     return 0
+
+
+def _is_config_dir(path: str) -> bool:
+    """The Claude config dir holds .credentials.json: a whole-dir Grep/Glob there is a secrets read."""
+    if not path:
+        return False
+    norm = path.replace("\\", "/").rstrip("/")
+    cfgs = [os.environ.get(k, "") for k in ("CLAUDE_CONFIG_DIR", "AGENTIC_DEV_CLAUDE_CONFIG_DIR")]
+    if any(c and norm.lower() == c.replace("\\", "/").rstrip("/").lower() for c in cfgs):
+        return True
+    return re.search(r"(^|/)\.claude[\w-]*$", norm, re.I) is not None or norm in ("~", "/home/node")
 
 
 def _settings_file() -> Path:
@@ -229,9 +247,16 @@ def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int 
             pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro)
         except iso.IsolationError as e:
             raise WorkerError(str(e)) from e
+        done = False
         try:  # host deadline a bit past the in-sandbox `timeout`, which ends the worker first
             code, out, err = _run(pl.argv, pl.cwd, pl.env, prompt, timeout + 90, on_timeout=pl.on_timeout)
+            done = True
         finally:
+            if not done:  # Ctrl+C or a crash: the container outlives its client, stop it before deleting its files
+                try:
+                    pl.on_timeout()
+                except Exception:
+                    pass
             pl.cleanup()
     secs = round(time.time() - start, 1)
     parsed: dict = {}

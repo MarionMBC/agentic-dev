@@ -257,9 +257,10 @@ Criterios:
 ## Workers aislados (`--isolation docker|wsl`)
 
 `agentic-dev claude "<encargo>" --task T --isolation docker` corre el worker en un contenedor (también se puede
-fijar con `AGENTIC_DEV_WORKER_ISOLATION` o con `"workers": {"isolation": "docker"}` en `.agent/config.json`). La imagen
-`agentic-dev-worker:2.1.337` (`docker/worker.Dockerfile`: Node 22 con digest fijo, claude-code 2.1.337, git, python3 y
-ripgrep) se construye sola la primera vez.
+fijar con `AGENTIC_DEV_WORKER_ISOLATION` o con `"workers": {"isolation": "docker"}` en `.agent/config.json`; con el
+valor configurado, también `security-ai` corre aislado). La imagen se llama `agentic-dev-worker:2.1.337-<hash>`, donde
+el hash sale del Dockerfile, así que editarlo produce una imagen nueva. La define `docker/worker.Dockerfile` (Node 22 con
+digest fijo, claude-code 2.1.337, git, python3 y ripgrep) y se construye sola la primera vez.
 
 | El contenedor ve | El contenedor no ve |
 |---|---|
@@ -268,8 +269,12 @@ ripgrep) se construye sola la primera vez.
 | el framework en solo lectura (para el guard) | los plugins sincronizados de la cuenta (van a un tmpfs) |
 
 Además: `--cap-drop ALL`, `no-new-privileges`, 4 GB, 2 CPU, 512 procesos, y `timeout` dentro del contenedor (con
-`docker kill` como respaldo). El guard corre adentro igual que en el host y bloquea, también, leer la copia de
-credenciales. La carpeta temporal con la copia se borra al terminar, y si una corrida se cae, la siguiente la limpia.
+`docker kill` como respaldo, también ante Ctrl+C). El guard corre adentro con la misma configuración que en el host,
+porque las variables `AGENTIC_DEV_RUNNER`, `_ALLOW`, `_PROTECTED_BRANCHES`, `_RUNNER_DENY_HOSTS` y `_GUARD` se pasan por
+nombre. Bloquea también leer la copia de credenciales, ya sea con Read, con Grep/Glob sobre la carpeta de config o con
+cat, base64, jq o python. Si Claude renueva el token adentro, la copia nueva vuelve al perfil del host antes de
+borrarse, para que no se pierda el refresh token rotado. Cada corrida anota su plazo, y una corrida caída la limpia la
+siguiente sin tocar las que siguen activas. Los commits hechos adentro llevan el `user.name`/`user.email` del repo.
 
 Límites: el contenedor tiene red, porque necesita la API de Anthropic; usa `--network` en tu propio fork si quieres
 un proxy con lista blanca. Un repo que es **worktree** de git no tiene su `.git` real dentro del contenedor, así que
@@ -277,7 +282,9 @@ git no funciona ahí; usa un clon. Con `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-
 de credenciales.
 
 `--isolation wsl` corre `claude` dentro de una distro WSL2 (`AGENTIC_DEV_WSL_DISTRO` o `workers.wsl_distro`), con el
-login propio de esa distro (`npm i -g @anthropic-ai/claude-code` y `claude` una vez adentro). Aísla las herramientas y el
+login propio de esa distro (`npm i -g @anthropic-ai/claude-code` y `claude` una vez adentro). La distro necesita
+`python3` >= 3.11 para el guard: si no lo tiene, se rechaza antes de lanzar el worker, en vez de correr sin guard. Aísla
+las herramientas y el
 árbol de procesos, **no** los archivos: WSL monta `C:` en `/mnt/c`. Para aislar archivos, usa Docker. No verificado en
 vivo en la máquina de desarrollo: solo tiene la VM interna de Docker Desktop, que se rechaza.
 

@@ -51,6 +51,12 @@ _CCUSAGE_ENV = {"PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH
 _MAX_LINE = 5 * 1024 * 1024  # a transcript line bigger than this (pasted blobs) is skipped, not parsed
 
 
+def _home_rx() -> re.Pattern:
+    """The home directory in any spelling node may print it: / or \\ (also JSON-escaped), any case."""
+    parts = [re.escape(x) for x in re.split(r"[\\/]+", str(Path.home())) if x]
+    return re.compile(("[\\\\/]*" if str(Path.home()).startswith(("/", "\\")) else "") + r"[\\/]+".join(parts), re.I)
+
+
 def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = None, timeout: int = 300) -> dict:
     """`ccusage claude <daily|session> --json --offline`: Claude Code transcripts only, bundled prices, no network.
     {"error"} on any failure (never a partial result)."""
@@ -81,7 +87,7 @@ def ccusage(report: str, since: str | None = None, dirs: list[Path] | None = Non
     if isinstance(data, dict):
         return data
     tail = (p.stderr or p.stdout).decode("utf-8", "replace").strip().splitlines()
-    last = tail[-1][:200].replace(str(Path.home()), "~") if tail else "sin salida"  # ends up in published costs.md
+    last = _home_rx().sub("~", tail[-1][:200]) if tail else "sin salida"  # ends up in published costs.md
     return {"error": f"ccusage exit {p.returncode}: {last}"}
 
 
@@ -121,8 +127,12 @@ def _mentions_task(f: Path, task_id: bytes, repo_root: Path) -> bool:
     component = re.compile(r"/" + name + r"(?![\w.-])|(?<![\w.-])" + name + r"/")
     root = _norm(str(repo_root.resolve())).rstrip("/")
     with f.open("rb") as fh:
-        for line in fh:
-            if len(line) > _MAX_LINE or b'"tool_use"' not in line or task_id not in line:
+        while line := fh.readline(_MAX_LINE + 1):
+            if len(line) > _MAX_LINE:  # never hold a pasted blob in memory; a task named only inside it is missed
+                while line and not line.endswith(b"\n"):
+                    line = fh.readline(_MAX_LINE + 1)
+                continue
+            if b'"tool_use"' not in line or task_id not in line:
                 continue
             try:
                 entry = json.loads(line)

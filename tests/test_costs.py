@@ -186,7 +186,10 @@ def test_otel_merge_set_idempotent_and_off():
 def test_otel_refuses_plain_http_to_a_remote_collector():
     with pytest.raises(ValueError, match="sin TLS"):
         claude_setup.otel_env("http://collector.example.com:4318")
-    for ok in ("http://localhost:4318", "http://127.0.0.1:4318", "http://[::1]:4318", "https://otel.example.com"):
+    with pytest.raises(ValueError, match="sin TLS"):
+        claude_setup.otel_env("http://127.evil.com:4318")  # a hostname, not the loopback range
+    for ok in ("http://localhost:4318", "http://127.0.0.1:4318", "http://127.1.2.3:4318", "http://[::1]:4318",
+               "https://otel.example.com"):
         assert claude_setup.otel_env(ok)["OTEL_EXPORTER_OTLP_ENDPOINT"] == ok
 
 
@@ -204,6 +207,21 @@ def test_ccusage_gets_a_minimal_env_and_runs_outside_the_repo(tmp_path, monkeypa
     err = costs.ccusage("daily", dirs=[tmp_path])["error"]
     assert "YOUTRACK_TOKEN" not in seen["env"] and "NPM_CONFIG_REGISTRY" in seen["env"]
     assert seen["cwd"] == tmp_path / "state" and "~/x: boom" in err and str(costs.Path.home()) not in err
+    home = str(costs.Path.home())
+    for spelling in (home.replace("\\", "/"), home.upper(), home.replace("\\", "\\\\")):
+        assert costs._home_rx().sub("~", f"at {spelling}/x") == "at ~/x"
+
+
+def test_huge_transcript_lines_are_skipped_without_losing_the_next_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(costs, "_MAX_LINE", 1000)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    f = tmp_path / "s.jsonl"
+    f.write_text("x" * 5000 + "TASK-004\n" + _tool_use("agentic-dev task advance TASK-004", cwd=str(repo)),
+                 encoding="utf-8")
+    assert costs._mentions_task(f, b"TASK-004", repo)
+    f.write_text(_tool_use("agentic-dev task advance TASK-004 " + "y" * 5000, cwd=str(repo)), encoding="utf-8")
+    assert not costs._mentions_task(f, b"TASK-004", repo)  # documented false negative, never a memory spike
 
 
 def test_otel_never_overrides_manual_telemetry_or_bad_endpoints():

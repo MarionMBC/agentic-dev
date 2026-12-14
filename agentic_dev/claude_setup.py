@@ -7,6 +7,7 @@ only reports what differs.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -163,13 +164,22 @@ def _write_settings(sp: Path, settings: dict) -> None:
 OTEL_MARK = "AGENTIC_DEV_OTEL"  # set together with the keys below: `--otel off` removes only what agentic-dev added
 
 
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback  # "127.evil.com" is a hostname, not 127/8
+    except ValueError:
+        return False
+
+
 def otel_env(endpoint: str) -> dict[str, str]:
     """Claude Code's native OpenTelemetry export (metrics claude_code.cost.usage / token.usage + api_request events)."""
     if not re.fullmatch(r"https?://([\w.-]+|\[[0-9a-fA-F:]+\])(:\d+)?(/[\w./-]*)?", endpoint):
         raise ValueError(f"endpoint OTLP inválido: {endpoint!r} (esperado http(s)://host[:puerto][/ruta]; IPv6 entre "
                          "corchetes)")
     host = re.match(r"https?://(\[[^\]]+\]|[^/:]+)", endpoint).group(1).strip("[]").lower()
-    if endpoint.startswith("http://") and host not in ("localhost", "127.0.0.1", "::1") and not host.startswith("127."):
+    if endpoint.startswith("http://") and not _loopback(host):
         raise ValueError(f"endpoint OTLP remoto sin TLS: {endpoint!r} (las métricas llevan cuenta y organización; "
                          "usa https:// o un collector local)")
     return {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_METRICS_EXPORTER": "otlp", "OTEL_LOGS_EXPORTER": "otlp",

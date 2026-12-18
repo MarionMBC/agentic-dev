@@ -287,6 +287,12 @@ Reporte final al usuario, en este formato y sin adornos:
   (pasó en un repo PHP, TASK-037/038).
 - Pendiente que espera datos externos: no hay `task block`. Anótalo en `.agent/known-issues.md`; si creas TASK, `task fail`
   solo vale en gates: avanzar hasta TEST y fallar con la misma firma hasta BLOCKED, luego artifact.
+- Imagen de deploy que empaqueta varias apps (p. ej. un nginx con sitio + panel + menú web) y producción atrasada
+  respecto de la integración: antes de construir, comparar el commit desplegado con la integración por app
+  (`git log <desplegado>..origin/<integración> -- apps/<x>`). Si otras apps traen cambios sin desplegar (o esperan
+  una API más nueva), no construir desde la integración: rama `deploy/<desplegado>-<task>` = commit desplegado +
+  `git checkout <merge> -- <archivos de la tarea>` (un cherry-pick choca con `.agent/` versionado), verificar que la
+  app tocada quede idéntica a la integración y anotar la decisión (pasó en un repo web, TASK-044).
 - Declarar éxito porque compiló. Compilar es el gate más débil.
 - Omitir la spec "porque es fácil": la spec de una tarea S son 10 líneas, escríbelas.
 - Arreglar tests cambiando la aserción para que pase sin entender por qué fallaba.

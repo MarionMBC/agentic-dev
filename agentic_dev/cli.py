@@ -210,6 +210,14 @@ def _task_branch(root: Path, st: dict, base: str | None) -> int:
     base = base or _integration_branch(root)
     name = st.get("branch") or f"agentic/{st['dir'][:60]}"
     if _git(root, "rev-parse", "--abbrev-ref", "HEAD") == name:
+        # Worktree created with `git worktree add -b`: the branch exists and is checked out, but the
+        # task never recorded it, so `task merge` later failed with "no tiene rama propia" (TASK-049).
+        if not st.get("branch"):
+            st["branch"], st["branch_base"] = name, base
+            st["git_base"] = st.get("git_base") or _git(root, "merge-base", "HEAD", base)[:7]
+            taskstate.save(root, st)
+            print(f"ya en {name} · registrada en la tarea (base {base}, rollback {st['git_base']})")
+            return 0
         print(f"ya en {name}")
         return 0
     _gitc(root, "fetch", "origin", base)

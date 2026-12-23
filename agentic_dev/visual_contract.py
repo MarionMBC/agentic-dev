@@ -22,6 +22,7 @@ from pathlib import Path
 from . import visual
 from .util import is_link_like, now_iso, redact
 
+MARK = ("<!-- agentic-dev:visual (lo reescribe la herramienta; notas propias fuera del bloque) -->", "<!-- /agentic-dev:visual -->")
 SPEC, EVIDENCE, JUDGE = "visual-spec.json", "visual-evidence.json", "visual-judge.json"
 MAX_DIFF_CAP, MAX_LOCAL_CAP = 0.10, 0.60
 UI_EXT = {".html", ".htm", ".css", ".scss", ".sass", ".less", ".styl", ".tsx", ".jsx", ".vue", ".svelte", ".astro",
@@ -363,7 +364,7 @@ def evidence_problems(root: Path, st: dict, td: Path) -> list[str]:
         out.append("el contrato o sus referencias cambiaron después de sellarse: `visual --reseal --reason \"...\"` y verificar de nuevo")
     if ev.get("contract") != sha:
         out.append("la evidencia es de otra versión del contrato: verificar de nuevo")
-    if ev.get("source") != fingerprint(root):
+    if st.get("state") != "DONE" and ev.get("source") != fingerprint(root):  # it held when the task closed; code goes on
         out.append("el código cambió después de la verificación: verificar de nuevo")
     if not ev.get("ok"):
         out.append("la última verificación falló")
@@ -438,13 +439,13 @@ def verify(root: Path, st: dict, td: Path, url: str | None, dev_command: str | N
     if linked(td):
         return {"ok": False, "usage": True, "error": f"{shots} es un enlace: no se escribe ni se borra a través de él"}
     shots.mkdir(parents=True, exist_ok=True)
-    for old in [*shots.glob("verify-*.png"), *shots.glob("diff-*.png"), td / EVIDENCE, td / JUDGE]:
-        old.unlink(missing_ok=True)  # evidence of an earlier run never survives a new one
     web = any(s.get("kind") != "image" for s in contract["screens"])
     img_bad = _render_images(root, contract)
     before = fingerprint(root)  # after rendering: a regenerated golden is part of the source being verified
 
     def run(live_url: str) -> dict:
+        for old in [*shots.glob("verify-*.png"), *shots.glob("diff-*.png"), td / EVIDENCE, td / JUDGE]:
+            old.unlink(missing_ok=True)  # evidence of an earlier run never survives a new one that did start
         with tempfile.TemporaryDirectory(prefix="agentic-visual-") as tmp:
             job, res = Path(tmp) / "job.json", Path(tmp) / "result.json"
             job.write_text(json.dumps({"url": live_url, "contract": contract, "taskDir": str(td), "root": str(root),
@@ -552,7 +553,8 @@ def outdated_shots(root: Path, st: dict, td: Path) -> bool:
 
 
 def write_markdown(root: Path, st: dict, td: Path) -> None:
-    """visual.md is always derived from the JSON evidence, at the moment it is read."""
+    """The tool's block of visual.md is always derived from the JSON evidence, at the moment it is read. What the agent
+    writes outside the markers (an AC it could not verify, and why) is kept."""
     try:
         results = json.loads((td / "visual.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -560,13 +562,19 @@ def write_markdown(root: Path, st: dict, td: Path) -> None:
     contract = markdown(root, st, td)
     if results or contract:
         body = visual.visual_markdown(results) if results else "# Visual QA\n"
-        (td / "visual.md").write_text(body + ("\n" + contract if contract else ""), encoding="utf-8")
+        f = td / "visual.md"
+        old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        before, _, rest = old.partition(MARK[0])
+        notes = [before, rest.partition(MARK[1])[2]] if rest else ["", "" if old.startswith("# Visual QA") else old]
+        block = f"{MARK[0]}\n{body}" + ("\n" + contract if contract else "") + MARK[1]
+        f.write_text("\n\n".join(x.strip() for x in (notes[0], block, notes[1]) if x.strip()) + "\n", encoding="utf-8")
 
 
 def markdown(root: Path, st: dict, td: Path) -> str:
     c, ev, j = _read(td / SPEC), _read(td / EVIDENCE), _read(td / JUDGE)
     if not ev:
-        return ""
+        return ("## Contrato visual\n\n- Resultado: **SIN VERIFICAR** · no hay evidencia del contrato\n\n### Juez independiente\n\n- pendiente\n"
+                if st.get("visual_contract") else "")
     esc = lambda s: re.sub(r"\s+", " ", str(s)).replace("|", "\\|")  # noqa: E731
     seal_ = st.get("visual_contract") or {}
     refs = any(s.get("reference") for s in c.get("screens") or [])

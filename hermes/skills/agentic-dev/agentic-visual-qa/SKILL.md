@@ -63,7 +63,7 @@ tarea sin nivel VERIFICADO.
    - **Tras deploy**: abre la URL de producción y captura la pantalla cambiada como `after-prod-*`.
 4. Mira las capturas (browser_vision o vision sobre los PNG de `screenshots/`): layout roto, textos cortados, contraste, solapamientos, responsive.
 5. Solo screenshots de estados relevantes (antes/después, desktop/mobile, componente modificado, errores). No uno por clic.
-6. Escribe/completa `visual.md` (el comando genera la tabla base): por AC visual → verificado / fallo / no verificable (por qué).
+6. Escribe/completa `visual.md` (el comando reescribe su bloque entre marcadores; tus notas van fuera de él): por AC visual → verificado / fallo / no verificable (por qué).
 7. Consola con errores nuevos, requests 5xx, overflow horizontal, o AC visual fallido → FAIL.
 8. **Lighthouse** (web, pantallas públicas o de mucho tráfico): `--lighthouse report` agrega P/A/BP/SEO (0–100) a
    `visual.md`. Compara contra `before`: una caída > 10 puntos en una pantalla tocada es hallazgo. `strict` usa

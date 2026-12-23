@@ -407,9 +407,39 @@ def test_report_never_shows_old_evidence_as_valid(repo):
     assert "(screenshots/verify-" not in body and "otra evidencia" in body
 
 
+def test_report_header_notes_and_a_run_that_never_started(repo, site, monkeypatch):
+    from agentic_dev import artifacts
+    monkeypatch.chdir(repo)
+    tid, td = passed(repo)
+    report = lambda: artifacts.build(repo, tid).read_text(encoding="utf-8")  # noqa: E731
+    assert "**VERIFICADO**" in report()
+    with (td / "visual.md").open("a", encoding="utf-8") as f:
+        f.write("\nAC3: no verificable, falta la impresora.\n")
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    assert cli.main(["visual", "--task", tid, "--verify", "--url", site]) == 2  # port in use: nothing ran
+    for _ in range(2):
+        body = report()
+        assert "Nivel de evidencia: **PROBADO**" in body and "UI review: sin evidencia vigente" in body
+        assert "**CUMPLE**" not in body and "PASS ·" not in body and body.count("falta la impresora") == 1
+    (td / vc.EVIDENCE).unlink()
+    assert "**SIN VERIFICAR**" in report()
+
+
+def test_closed_task_keeps_its_report_when_the_code_moves_on(repo):
+    from agentic_dev import artifacts
+    tid, _ = passed(repo)
+    taskstate.advance(repo, tid)
+    artifacts.build(repo, tid)
+    assert taskstate.advance(repo, tid)["state"] == "DONE"
+    (repo / "index.html").write_text("la tarea siguiente", encoding="utf-8")
+    body = artifacts.build(repo, tid).read_text(encoding="utf-8")
+    assert "**VERIFICADO**" in body and "**CUMPLE**" in body
+
+
 def test_report_bold_around_code_and_no_injection_through_it():
     from agentic_dev.htmlreport import md_to_html
     assert "<strong>base <code>a&lt;b</code></strong>" in md_to_html("**base `a<b`**")
+    assert '<img alt="m"' in md_to_html("![`m`](screenshots/a.png)", lambda s: "data:x")
     h = md_to_html('[x`"onclick=y`](http://a/`"b`) ![`"z`](screenshots/a.png) \x020\x02')
     assert "\x02" not in h and "href" not in h and "<img" not in h
 

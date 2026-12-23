@@ -49,7 +49,8 @@ def _inline(text: str, img_src) -> str:
         codes.append(f"<code>{html.escape(m.group(1))}</code>")
         return f"\x02{len(codes) - 1}\x02"
 
-    t = _inline_plain(re.sub(r"`([^`]+)`", code, _no_ctl(text)), img_src)
+    text = re.sub(r"!\[([^\]]*)\](?=\()", lambda m: "![" + m.group(1).replace("`", "") + "]", _no_ctl(text))
+    t = _inline_plain(re.sub(r"`([^`]+)`", code, text), img_src)
     return re.sub(r"\x02(\d+)\x02", lambda m: codes[int(m.group(1))], t)
 
 

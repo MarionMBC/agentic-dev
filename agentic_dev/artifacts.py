@@ -63,10 +63,14 @@ def build(root: Path, task_id: str) -> Path:
     sec = json.loads((d / "security.json").read_text(encoding="utf-8")) if (d / "security.json").exists() else None
     shots = sorted(p.name for p in (d / "screenshots").glob("*.png")) if (d / "screenshots").exists() else []
 
-    if (d / visual_contract.EVIDENCE).is_file():  # says what holds now, not what held when it was verified
+    unproven = False  # past VISUAL_QA, but the gate would not accept its evidence today
+    if st.get("visual_gate") and (st.get("visual_contract") or (d / visual_contract.EVIDENCE).is_file()):  # says what holds now, not what held when it was verified
         visual_contract.write_markdown(root, st, d)
         if visual_contract.outdated_shots(root, st, d):
             shots = [s for s in shots if not s.startswith(("verify-", "diff-"))]
+        unproven = "VISUAL_QA" not in st["skipped"] and visual_contract.required(root, st) \
+            and bool(visual_contract.gate_problems(root, st, d))
+        v = {**v, "verified": v["verified"] and not unproven}
 
     research = st.get("kind") == "research"
     qg = []
@@ -106,6 +110,8 @@ def build(root: Path, task_id: str) -> Path:
             unseen = step == "VISUAL_QA" and v["tested"] and not v["verified"]
             qg.append(f"- – {label}: omitido — {st['skipped'][step]}"
                       + (" — el cambio se ve y NO se verificó en pantalla" if unseen else ""))
+        elif step == "VISUAL_QA" and unproven:
+            qg.append(f"- ? {label}: sin evidencia vigente")
         else:
             qg.append(f"- {'✓' if passed else '?'} {label}: {'completado' if passed else 'no completado'}")
     qg.append(f"- ✓ artifact generado: {now_iso()}")

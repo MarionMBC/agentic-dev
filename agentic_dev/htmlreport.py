@@ -26,7 +26,7 @@ h2{font-size:1.2rem;margin:36px 0 10px;padding-top:12px;border-top:1px solid var
 p,li{overflow-wrap:anywhere}ul{padding-left:1.3em}code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.9em}
 pre{background:var(--code);padding:12px 14px;border-radius:8px;overflow:auto;font-size:.85rem;line-height:1.45}pre code{padding:0;background:none}
 blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);color:var(--mut)}
-figure{margin:0}img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;display:block;margin:10px 0 4px}
+figure{margin:0}.shot{max-height:640px;overflow:auto;border:1px solid var(--line);border-radius:8px;margin:10px 0 4px}.shot img{border:0;border-radius:0;margin:0}img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;display:block;margin:10px 0 4px}
 img.phone{max-width:min(100%,390px)}.cap{color:var(--mut);font-size:.85rem;margin-bottom:18px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
 a{color:inherit}
 .tw{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;font-size:.9rem;min-width:100%}
@@ -70,7 +70,8 @@ def _inline_plain(text: str, img_src) -> str:
         if resolved is None:  # not one of the task's own screenshots: shown as text, never fetched or embedded
             return f'<span class="cap">[imagen omitida: {html.escape(src)}]</span>'
         phone = ' class="phone"' if "mobile" in alt else ""
-        return f'<figure><img{phone} alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+        # a full-page capture can be 50 screens tall: it scrolls in its own frame
+        return f'<figure><div class="shot" tabindex="0" role="region" aria-label="{alt}"><img{phone} alt="{alt}" src="{html.escape(resolved)}" loading="lazy"></div><figcaption class="cap">{alt}</figcaption></figure>'
 
     t = re.sub(r"!\[([^\]\x02]*)\]\(([^)\s\x02]+)\)", img, t)
     # \0 excluded: an image placeholder inside a link would put a <figure> (and its quotes) into href="…"

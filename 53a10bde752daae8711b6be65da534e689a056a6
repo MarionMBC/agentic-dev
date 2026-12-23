@@ -1,0 +1,3 @@
+Ledger TASK-009: rama agentic/TASK-009-2026-12-22-v2-6-verificaci-n-visual-con-contrato-y- @ 51bf6dc · main antes del merge: f2bebd5
+revertir: git revert -m 1 53a10bd · re-aplicar tras revertir: git revert <hash-del-revert>
+artifact: https://claude.ai/artifact/TJNS72NkGsNbm8jaqkhTUy

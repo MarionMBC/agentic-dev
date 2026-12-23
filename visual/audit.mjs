@@ -1,7 +1,9 @@
 // Runs INSIDE the page (page.evaluate). Pure geometry over the rendered DOM: finds what a screenshot reviewer misses
 // (text cut, covered or printed over other text, broken images, blank page, leaked placeholders).
 // Returns [{rule, severity: 'error'|'warn', selector, detail}]. Coordinates are CSS pixels.
-export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
+export function auditPage({ ignore = [], mode = 'full' } = {}) {
+  // Whole text plus where to cut it: verify.mjs hides the secrets before cutting, and the page never receives them.
+  const quote = (t, n) => `\u0002${n}\u0003${t.slice(0, 5000).replace(/[\u0002-\u0004]/g, '')}\u0004`;
   const up = (e) => e.parentElement || (e.getRootNode() instanceof ShadowRoot ? e.getRootNode().host : null);
   const out = [];
   const seen = new Set();
@@ -67,7 +69,7 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
   collect(document.body, false);
   for (const [n, shadow] of nodes) {
     const el = n.parentElement;
-    const txt = hide.reduce((t, x) => t.split(x).join('***'), n.data.trim());
+    const txt = n.data.trim();
     if (!txt || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/.test(el.tagName)) continue;
     if (ignored(el) || !shown(el) || srOnly(el)) continue;
     const range = document.createRange();
@@ -89,13 +91,13 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
     for (const { el, txt } of texts) {
       if (el.closest('code,pre,textarea')) continue;
       const m = /\[object Object\]|\{\{[^}]*\}\}|\bNaN\b|^null$|\bundefined\b/.test(txt) || /lorem ipsum/i.test(txt);
-      if (m) add('dato-sin-resolver', 'error', el, `texto visible «${txt.slice(0, 80)}»`);
+      if (m) add('dato-sin-resolver', 'error', el, `texto visible «${quote(txt, 80)}»`);
     }
     for (const img of images) {
       if (ignored(img) || !shown(img)) continue;
       const r = img.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
-      if (img.complete && img.naturalWidth === 0) { add('imagen-rota', 'error', img, `no cargó: ${(img.currentSrc || img.src).slice(0, 120)}`); continue; }
+      if (img.complete && img.naturalWidth === 0) { add('imagen-rota', 'error', img, `no cargó: ${quote((img.currentSrc || img.src), 120)}`); continue; }
       if (img.naturalWidth && r.width > 32 && cs(img).objectFit === 'fill' && !/\.svg(\?|$)/i.test(img.currentSrc)) {
         const k = (r.width / r.height) / (img.naturalWidth / img.naturalHeight);
         if (k > 1.1 || k < 0.9) add('imagen-deformada', 'error', img, `proporción ${(r.width / r.height).toFixed(2)}, original ${(img.naturalWidth / img.naturalHeight).toFixed(2)}`);
@@ -135,7 +137,7 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
       const decor = !!el.closest('[aria-hidden=true]');
       if (cut > 0) {
         add('texto-cortado', ellipsis || !left || decor ? 'warn' : 'error', el,
-          `«${txt.slice(0, 60)}» pierde ${Math.round(cut)}px dentro de ${sel(by)}${ellipsis ? ' (con puntos suspensivos)' : !left ? ' (oculto por completo)' : decor ? ' (decorativo)' : ''}`);
+          `«${quote(txt, 60)}» pierde ${Math.round(cut)}px dentro de ${sel(by)}${ellipsis ? ' (con puntos suspensivos)' : !left ? ' (oculto por completo)' : decor ? ' (decorativo)' : ''}`);
       }
       for (const r of rects) {
         const right = r.right + scrollX;
@@ -143,7 +145,7 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
           if (right > document.documentElement.clientWidth + 2 && !cut) {
             let scroller = false;
             for (let a = el; a && a !== document.body; a = up(a)) if (/auto|scroll/.test(cs(a).overflowX)) scroller = true;
-            if (!scroller) add('texto-cortado', 'error', el, `«${txt.slice(0, 60)}» se sale ${Math.round(right - document.documentElement.clientWidth)}px de la pantalla`);
+            if (!scroller) add('texto-cortado', 'error', el, `«${quote(txt, 60)}» se sale ${Math.round(right - document.documentElement.clientWidth)}px de la pantalla`);
           }
         }
       }
@@ -182,7 +184,7 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
       if (at < 0) continue; // clipped or pointer-events:none: not decidable here
       const cover = stack.slice(0, at).find((e) => !e.contains(t.el) && !t.el.contains(e) && opaque(e));
       if (!cover) continue;
-      add('texto-tapado', floats(cover) ? 'warn' : 'error', t.el, `«${t.txt.slice(0, 60)}» queda debajo de ${sel(cover)}`);
+      add('texto-tapado', floats(cover) ? 'warn' : 'error', t.el, `«${quote(t.txt, 60)}» queda debajo de ${sel(cover)}`);
     }
   }
   const visibleAt = (el, x, y) => {
@@ -207,7 +209,7 @@ export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
       const x = (l + rr) / 2;
       // both visible at two heights: on the edge of a clipped list one point can touch both without any overlap
       if ([0.25, 0.75].every((k) => visibleAt(a.el, x, t + (bt - t) * k) && visibleAt(b.el, x, t + (bt - t) * k))) {
-        add('texto-encimado', floats(a.el) || floats(b.el) ? 'warn' : 'error', b.el, `«${b.txt.slice(0, 40)}» se imprime sobre «${a.txt.slice(0, 40)}» (${sel(a.el)})`);
+        add('texto-encimado', floats(a.el) || floats(b.el) ? 'warn' : 'error', b.el, `«${quote(b.txt, 40)}» se imprime sobre «${quote(a.txt, 40)}» (${sel(a.el)})`);
       }
     }
   }

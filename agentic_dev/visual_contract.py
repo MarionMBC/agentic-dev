@@ -210,7 +210,7 @@ def digest(td: Path) -> str:
 # ------------------------------------------------------------------ source tree
 def _git(root: Path, *args: str, env: dict | None = None) -> str | None:
     try:
-        p = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=root, capture_output=True, text=True,
+        p = subprocess.run(["git", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", *args], cwd=root, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=180, env={**os.environ, **(env or {})})
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -219,6 +219,11 @@ def _git(root: Path, *args: str, env: dict | None = None) -> str | None:
 
 def _common(d: Path) -> str | None:
     return _git(d, "rev-parse", "--path-format=absolute", "--git-common-dir") if (d / ".git").exists() else None
+
+
+def _runs_commands(d: Path) -> bool:
+    """A nested repository brings its own config, and `git add` runs the filters named there: read those files without git."""
+    return bool(_git(d, "config", "--local", "--get-regexp", r"^(filter|include|includeif|extensions\.worktreeconfig)"))
 
 
 def _tree(top: Path) -> list[str] | None:
@@ -246,7 +251,10 @@ def _tree(top: Path) -> list[str] | None:
         # submodule or nested repository: git only gives its commit, and it can have uncommitted changes
         if ln.startswith("160000 ") and _common(top / name) == _common(top):
             continue  # a worktree of this same repository: somebody else's work
-        inner = _tree(top / name) if ln.startswith("160000 ") and (top / name / ".git").exists() else None
+        inner = None
+        if ln.startswith("160000 ") and (top / name / ".git").exists():
+            inner = None if _runs_commands(top / name) else _tree(top / name)
+            inner = _walk(top / name, None) if inner is None else inner
         rows += [ln] if inner is None else [r.replace("\t", f"\t{name}/", 1) for r in inner]
     return rows
 
@@ -581,8 +589,9 @@ def write_markdown(root: Path, st: dict, td: Path) -> None:
         body = visual.visual_markdown(results) if results else "# Visual QA\n"
         f = td / "visual.md"
         old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        body, contract = (x.replace("<!--", "<! --") for x in (body, contract))  # page text cannot close the block
         before, _, rest = old.partition(MARK[0])
-        notes = [before, rest.partition(MARK[1])[2]] if rest else ["", "" if "| Viewport | Ruta |" in old else old]
+        notes = [before, rest.rpartition(MARK[1])[2] if MARK[1] in rest else ""] if rest else ["", "" if "| Viewport | Ruta |" in old else old]
         block = f"{MARK[0]}\n{body}" + ("\n" + contract if contract else "") + MARK[1]
         f.write_text("\n\n".join(x.strip() for x in (notes[0], block, notes[1]) if x.strip()) + "\n", encoding="utf-8")
 

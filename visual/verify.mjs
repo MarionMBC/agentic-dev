@@ -32,6 +32,9 @@ const scrub = (v) => {
   if (Array.isArray(v)) return v.map(scrub);
   return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)])) : v;
 };
+const audit = async (page, opts) => (await page.evaluate(auditPage, opts)).map((x) => ({
+  ...x, detail: x.detail.replace(/\u0002(\d+)\u0003([^\u0004]*)\u0004/g, (_, n, t) => clean(t).slice(0, Number(n))),
+}));
 const first = (e) => clean(e.message.split('\n')[0]).slice(0, 300);
 const slug = (s) => String(s).replace(/[^\w-]+/g, '_');
 
@@ -243,7 +246,7 @@ async function webScreen(browser, sc, vp) {
     await page.evaluate(() => scrollTo(0, 0));
 
     const ignore = (sc.layout_ignore || []).map((x) => x.selector);
-    const found = await page.evaluate(auditPage, { ignore, mode: 'full', hide: secrets });
+    const found = await audit(page, { ignore, mode: 'full' });
     const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (over > 1) bad('desborde-horizontal', `la página es ${over}px más ancha que la pantalla`);
 
@@ -272,7 +275,7 @@ async function webScreen(browser, sc, vp) {
       if (!e.reference.ok) bad('referencia', e.reference.why);
     }
     // last, because scrolling can close menus: what is painted further down, in the page and in its scrolling panels
-    const painted = async () => found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted', hide: secrets }));
+    const painted = async () => found.push(...await audit(page, { ignore, mode: 'painted' }));
     const [height, vh] = await page.evaluate(() => [document.documentElement.scrollHeight, innerHeight]);
     const partial = (name, total, seen) => e.warnings.push({ rule: 'revisado-por-muestras', detail: `${name}: ${total}px de contenido, se revisaron ${seen} tramos (inicio, intermedios y final)` });
     const stops = (view, total, max) => { // scroll positions after the first one; evenly spread when there are too many

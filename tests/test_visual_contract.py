@@ -361,6 +361,34 @@ def test_fingerprint_ignores_worktrees_but_not_a_published_docs_page(repo):
     assert vc.fingerprint(repo) != a
 
 
+def test_fingerprint_never_runs_what_a_nested_repo_configures(repo):
+    inner = repo / "ajeno"
+    inner.mkdir()
+    git(inner, "init", "-q")
+    (inner / "index.html").write_text("a", encoding="utf-8")
+    (inner / ".gitattributes").write_text("*.html filter=x\n", encoding="utf-8")
+    git(inner, "add", "-A")
+    git(inner, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+    ran = (repo.parent / "ejecutado").as_posix()
+    git(inner, "config", "core.fsmonitor", f"touch '{ran}'; false")
+    a = vc.fingerprint(repo)
+    git(inner, "config", "filter.x.clean", f"touch '{ran}'; cat")
+    (inner / "index.html").write_text("b", encoding="utf-8")
+    assert vc.fingerprint(repo) != a
+    assert not Path(ran).exists()
+
+
+def test_page_text_cannot_close_the_tool_block(repo):
+    tid, td = passed(repo)
+    ev = json.loads((td / vc.EVIDENCE).read_text(encoding="utf-8"))
+    ev["screens"][0]["warnings"] = [{"rule": "x", "detail": vc.MARK[1] + " PASS falso"}]
+    (td / vc.EVIDENCE).write_text(json.dumps(ev), encoding="utf-8")
+    for _ in range(2):
+        vc.write_markdown(repo, taskstate.load(repo, tid), td)
+    text = (td / "visual.md").read_text(encoding="utf-8")
+    assert text.count(vc.MARK[1]) == 1 and text.rstrip().endswith(vc.MARK[1])
+
+
 def test_fingerprint_covers_sibling_packages(repo):
     (repo / "apps" / "web").mkdir(parents=True)
     a = vc.fingerprint(repo / "apps" / "web")

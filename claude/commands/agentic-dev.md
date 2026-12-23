@@ -58,7 +58,12 @@ Instalados con `agentic-dev install-claude` en los perfiles `~/.claude` y `~/.cl
 Todo cambio que altere algo renderizado (panel web, app Flutter, correo, PDF, página pública) va con `--ui` y pasa
 VISUAL_QA de verdad. `task skip T VISUAL_QA` solo si el diff no toca nada visible (reglas, funciones sin UI, scripts),
 con ese motivo literal.
-- Web: `agentic-dev visual --task T --label after --start --url http://localhost:<puerto> --paths <rutas de la spec>`,
+- **V2.6 contrato visual (obligatorio, lo hace cumplir `task advance`)**: antes de programar, `agentic-dev visual --task T
+  --init` y completar `visual-spec.json` con lo que pidió el usuario (textos, colores, medidas, estados; su mockup o captura
+  como `reference`). En VISUAL_QA: `agentic-dev visual --task T --verify --start` y después `--judge`. Si algo no cumple se
+  corrige el código, no el contrato. Formato y reglas: skill `agentic-visual-qa`. Al reportar, distingue lo comparado con una
+  referencia de lo que solo cumplió expectativas, y di qué zonas quedaron sin comprobar.
+- Capturas sueltas (además del contrato): `agentic-dev visual --task T --label after --start --url http://localhost:<puerto> --paths <rutas de la spec>`,
   luego los flujos de la spec en el navegador (claude-in-chrome o Playwright) con sesión iniciada cuando la pantalla
   lo exija. Capturas en `.agent/artifacts/<T>/screenshots/` (`before-*` en PLAN si sirve, `after-*` siempre).
 - **V2 accesibilidad**: cada captura corre axe-core (WCAG 2.1 AA). `visual.md` muestra «A11y graves/total». Una

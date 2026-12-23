@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+// Contract verification: renders every screen of visual-spec.json and compares it with what was asked for.
+// Usage: node verify.mjs <job.json>   job = {url, contract, taskDir, root, out, result}
+// Writes `result` (JSON). Exit 0 = everything holds, 1 = something does not, 2 = could not run.
+import { chromium, devices } from 'playwright';
+import { PNG } from 'pngjs';
+import pixelmatch from 'pixelmatch';
+import fs from 'node:fs';
+import path from 'node:path';
+import { auditPage } from './audit.mjs';
+
+const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const { contract, taskDir, root, out } = job;
+const VIEWPORTS = {
+  desktop: { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
+  tablet: { ...devices['iPad (gen 7)'] },
+  mobile: { ...devices['Pixel 7'] },
+};
+for (const [name, v] of Object.entries(contract.viewport_sizes || {})) {
+  VIEWPORTS[name] = { viewport: { width: v.width, height: v.height }, deviceScaleFactor: v.scale || 1, isMobile: !!v.mobile, hasTouch: !!v.mobile };
+}
+const POLL = 5000;
+const redact = (s) => String(s).replace(/([?&](?:token|key|apikey|api_key|access_token|auth|signature|sig|code)=)[^&#\s]+/gi, '$1***');
+const first = (e) => redact(e.message.split('\n')[0]).slice(0, 300);
+const slug = (s) => String(s).replace(/[^\w-]+/g, '_');
+
+async function settle(page) {
+  await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    const h = document.documentElement.scrollHeight; // trigger lazy images
+    for (let y = 0; y < Math.min(h, 20000); y += innerHeight) { scrollTo(0, y); await new Promise((r) => setTimeout(r, 40)); }
+    scrollTo(0, 0);
+    await Promise.race([
+      Promise.all([...document.images].filter((i) => !i.complete).map((i) => new Promise((r) => { i.onload = i.onerror = r; }))),
+      new Promise((r) => setTimeout(r, 5000)),
+    ]);
+  });
+}
+
+async function step(page, s) {
+  const [op] = Object.keys(s);
+  const v = s[op];
+  if (op === 'goto') return page.goto(new URL(v, job.url).toString(), { waitUntil: 'load', timeout: 45000 });
+  if (op === 'click') return page.locator(v).click({ timeout: 10000 });
+  if (op === 'hover') return page.locator(v).hover({ timeout: 10000 });
+  if (op === 'check') return page.locator(v).check({ timeout: 10000 });
+  if (op === 'wait_for') return page.locator(v).first().waitFor({ state: 'visible', timeout: 15000 });
+  if (op === 'wait_url') return page.waitForURL((u) => u.pathname === v, { timeout: 15000 });
+  if (op === 'press') return page.locator(v.selector).press(v.key, { timeout: 10000 });
+  if (op === 'select') return page.locator(v.selector).selectOption(v.value, { timeout: 10000 });
+  if (op === 'fill') {
+    if (v.env && !process.env[v.env]) throw new Error(`falta la variable de entorno ${v.env}`);
+    return page.locator(v.selector).fill(v.env ? process.env[v.env] : String(v.value), { timeout: 10000 });
+  }
+  throw new Error(`paso desconocido: ${op}`);
+}
+
+const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+const one = async (page, selector) => {
+  const n = await page.locator(selector).count();
+  if (n !== 1) throw new Error(`«${selector}» encuentra ${n} elementos, se espera exactamente 1`);
+  return page.locator(selector);
+};
+
+// each returns null when it holds, or the reason it does not
+const CHECKS = {
+  visible: async (page, v) => {
+    const loc = page.locator(v).first();
+    if (!(await loc.count())) return `«${v}» no existe`;
+    if (!(await loc.isVisible())) return `«${v}» existe pero no se ve`;
+    await loc.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    return loc.evaluate((el, name) => {
+      let o = 1;
+      for (let e = el; e; e = e.parentElement) o *= Number(getComputedStyle(e).opacity);
+      if (o < 0.1) return `«${name}» es transparente (opacidad ${o.toFixed(2)})`;
+      const r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return `«${name}» queda fuera de la pantalla`;
+      if (getComputedStyle(el).pointerEvents === 'none') return null;
+      const top = document.elementFromPoint(x, y);
+      return !top || top === el || el.contains(top) || top.contains(el) ? null : `«${name}» está tapado por <${top.tagName.toLowerCase()} class="${top.className}">`;
+    }, v);
+  },
+  hidden: async (page, v) => ((await page.locator(v).filter({ visible: true }).count()) ? `«${v}» se ve y no debería` : null),
+  text: async (page, v) => {
+    const got = norm(await (await one(page, v.selector)).innerText());
+    if (v.equals !== undefined) return got === norm(v.equals) ? null : `«${v.selector}» dice «${got.slice(0, 160)}», se espera «${v.equals}»`;
+    return got.includes(norm(v.contains)) ? null : `«${v.selector}» dice «${got.slice(0, 160)}», no contiene «${v.contains}»`;
+  },
+  value: async (page, v) => {
+    const got = await (await one(page, v.selector)).inputValue();
+    return got === String(v.equals) ? null : `«${v.selector}» tiene «${got}», se espera «${v.equals}»`;
+  },
+  count: async (page, v) => {
+    const n = await page.locator(v.selector).filter({ visible: true }).count();
+    return n === v.equals ? null : `«${v.selector}»: ${n} visibles, se esperan ${v.equals}`;
+  },
+  css: async (page, v) => {
+    // the expected value goes through the browser too, so "#0a7" and "rgb(0, 170, 119)" are the same
+    const [got, want] = await (await one(page, v.selector)).evaluate((el, q) => {
+      const probe = document.createElement('div');
+      probe.style.setProperty(q.property, q.equals);
+      const accepted = probe.style.getPropertyValue(q.property) !== '';
+      el.parentElement.appendChild(probe);
+      const w = accepted ? getComputedStyle(probe).getPropertyValue(q.property) : null;
+      probe.remove();
+      return [getComputedStyle(el).getPropertyValue(q.property), w];
+    }, v);
+    if (want === null) return `valor CSS inválido en el contrato: ${v.property}: ${v.equals}`;
+    return got === want || got === String(v.equals) ? null : `«${v.selector}» ${v.property} = ${got}, se espera ${v.equals}`;
+  },
+  box: async (page, v) => {
+    const b = await (await one(page, v.selector)).boundingBox();
+    if (!b) return `«${v.selector}» no tiene caja`;
+    const tol = v.tolerance ?? 1;
+    const off = ['x', 'y', 'width', 'height'].filter((k) => v[k] !== undefined && Math.abs(b[k] - v[k]) > tol);
+    return off.length ? `«${v.selector}» ${off.map((k) => `${k}=${b[k].toFixed(1)} (se espera ${v[k]}±${tol})`).join(', ')}` : null;
+  },
+  url: async (page, v) => {
+    const u = new URL(page.url());
+    return u.pathname + (v.includes('?') ? u.search : '') === v ? null : `la dirección es ${u.pathname}, se espera ${v}`;
+  },
+};
+
+async function runExpect(page, e, until) { // `until` is shared by the whole screen; each check runs at least once
+  const [op] = Object.keys(e);
+  let why;
+  do {
+    try { why = await CHECKS[op](page, e[op]); } catch (err) { why = first(err); }
+    if (!why) return { check: e, ok: true };
+    await page.waitForTimeout(250);
+  } while (Date.now() < until);
+  return { check: e, ok: false, why };
+}
+
+function pad(png, w, h) {
+  if (png.width === w && png.height === h) return png;
+  const p = new PNG({ width: w, height: h }); // transparent: differs from any content over the checkerboard
+  PNG.bitblt(png, p, 0, 0, png.width, png.height, 0, 0);
+  return p;
+}
+
+function compare(actualBuf, refFile, diffFile, opts, boxes, scale) {
+  const a = PNG.sync.read(actualBuf);
+  const r = PNG.sync.read(fs.readFileSync(refFile));
+  if (a.width !== r.width) return { ok: false, why: `la referencia mide ${r.width}px de ancho y la captura ${a.width}px: exportarla a ese ancho o declarar viewport_sizes` };
+  const w = a.width;
+  const h = Math.max(a.height, r.height);
+  const mask = new Uint8Array(w * h);
+  for (const b of boxes) {
+    for (let y = Math.max(0, Math.floor(b.y * scale)); y < Math.min(h, Math.ceil((b.y + b.height) * scale)); y++) {
+      mask.fill(1, y * w + Math.max(0, Math.floor(b.x * scale)), y * w + Math.min(w, Math.max(0, Math.ceil((b.x + b.width) * scale))));
+    }
+  }
+  const masked = mask.reduce((n, x) => n + x, 0) / (w * h);
+  const diff = new PNG({ width: w, height: h });
+  const A = pad(a, w, h).data;
+  const R = pad(r, w, h).data;
+  const base = { threshold: opts.threshold ?? 0.1, ignoreMask: mask };
+  const ratio = pixelmatch(A, R, diff.data, w, h, base) / (w * h);
+  const win = Math.min(48, w, h);
+  const local = pixelmatch(A, R, null, w, h, { ...base, windowSize: win }) / (win * win);
+  const maxDiff = opts.max_diff ?? 0.01;
+  const maxLocal = opts.max_local_diff ?? 0.2;
+  const res = { ratio, local, masked, maxDiff, maxLocal, heightDelta: a.height - r.height, ok: true };
+  if (masked > 0.3) Object.assign(res, { ok: false, why: `las máscaras tapan ${(masked * 100).toFixed(0)}% de la imagen (máximo 30%)` });
+  else if (ratio > maxDiff) Object.assign(res, { ok: false, why: `difiere ${(ratio * 100).toFixed(2)}% de la referencia (máximo ${(maxDiff * 100).toFixed(2)}%)` });
+  else if (local > maxLocal) Object.assign(res, { ok: false, why: `hay una zona de ${win}×${win}px que difiere ${(local * 100).toFixed(0)}% (máximo ${(maxLocal * 100).toFixed(0)}%)` });
+  if (!res.ok || ratio > 0) { fs.writeFileSync(diffFile, PNG.sync.write(diff)); res.diff = path.basename(diffFile); }
+  return res;
+}
+
+function flat(buf) { // a screenshot of a single colour is never evidence
+  const { data } = PNG.sync.read(buf);
+  for (let i = 4; i < data.length; i += 4) if (data[i] !== data[0] || data[i + 1] !== data[1] || data[i + 2] !== data[2]) return false;
+  return true;
+}
+
+async function webScreen(browser, sc, vp) {
+  const e = { id: sc.id, viewport: vp, path: sc.path, ac: sc.ac || [], problems: [], warnings: [], checks: [], shot: null };
+  const bad = (rule, detail) => e.problems.push({ rule, detail });
+  const preset = VIEWPORTS[vp];
+  const ctxOpts = { ...preset, ignoreHTTPSErrors: true, reducedMotion: 'reduce' };
+  if (contract.locale) ctxOpts.locale = contract.locale;
+  if (contract.timezone) ctxOpts.timezoneId = contract.timezone;
+  if (sc.color_scheme) ctxOpts.colorScheme = sc.color_scheme;
+  if (contract.storage_state && !sc.anonymous) ctxOpts.storageState = path.resolve(root, contract.storage_state);
+  const ctx = await browser.newContext(ctxOpts);
+  const page = await ctx.newPage();
+  const allow = [...(contract.allow || []), ...(sc.allow || [])];
+  const noise = (rule, text) => {
+    const a = allow.find((x) => text.includes(x.match));
+    if (a) e.warnings.push({ rule, detail: `${text} (permitido: ${a.reason})` });
+    else bad(rule, text);
+  };
+  try {
+    if (contract.setup && !sc.anonymous) for (const s of contract.setup) await step(page, s);
+    page.on('console', (m) => m.type() === 'error' && noise('consola', redact(m.text()).slice(0, 300)));
+    page.on('pageerror', (x) => noise('excepcion', first(x)));
+    page.on('response', (r) => r.status() >= 400 && noise('http', `${r.status()} ${redact(r.url())}`));
+    page.on('requestfailed', (r) => r.failure()?.errorText !== 'net::ERR_ABORTED' && noise('red', `${r.failure()?.errorText} ${redact(r.url())}`));
+    const target = new URL(sc.path, job.url);
+    const resp = await page.goto(target.toString(), { waitUntil: 'load', timeout: 45000 });
+    e.status = resp?.status() ?? null;
+    if (e.status >= 400) bad('http', `la página respondió ${e.status}`);
+    await settle(page);
+    const landed = new URL(page.url()).pathname.replace(/(.)\/$/, '$1');
+    const want = (sc.final_path || target.pathname).replace(/(.)\/$/, '$1');
+    if (landed !== want) bad('redireccion', `se pidió ${want} y terminó en ${landed}`);
+    for (const s of sc.steps || []) await step(page, s);
+    if (sc.steps?.length) await settle0(page);
+    const until = Date.now() + POLL;
+    for (const x of sc.expect || []) e.checks.push(await runExpect(page, x, until));
+    for (const c of e.checks.filter((x) => !x.ok)) bad('expectativa', c.why);
+    await page.evaluate(() => scrollTo(0, 0));
+
+    // layout audit: whole page once, then what is painted at each scroll position
+    const ignore = (sc.layout_ignore || []).map((x) => x.selector);
+    const found = await page.evaluate(auditPage, { ignore, mode: 'full' });
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    const vh = await page.evaluate(() => innerHeight);
+    for (let y = vh; y < Math.min(height, vh * 15); y += vh) {
+      await page.evaluate((to) => scrollTo(0, to), y);
+      found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted' }));
+    }
+    await page.evaluate(() => scrollTo(0, 0));
+    const seen = new Set();
+    for (const f of found) {
+      const k = f.rule + f.selector + f.detail;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      (f.severity === 'error' ? e.problems : e.warnings).push({ rule: f.rule, detail: `${f.selector}: ${f.detail}` });
+    }
+    const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    if (over > 1) bad('desborde-horizontal', `la página es ${over}px más ancha que la pantalla`);
+
+    // stable evidence: two equal frames in a row, outside the declared masks
+    const mask = (sc.mask || []).map((x) => page.locator(x.selector));
+    const fullPage = sc.full !== false;
+    const snap = () => page.screenshot({ fullPage, animations: 'disabled', caret: 'hide', mask, maskColor: '#ff00ff' });
+    let prev = await snap();
+    let stable = false;
+    for (let i = 0; i < 6 && !stable; i++) {
+      await page.waitForTimeout(300);
+      const cur = await snap();
+      stable = cur.equals(prev);
+      prev = cur;
+    }
+    if (!stable) bad('inestable', 'la pantalla sigue cambiando: congelar el dato o declararlo en mask');
+    const buf = mask.length ? await page.screenshot({ fullPage, animations: 'disabled', caret: 'hide' }) : prev;
+    e.shot = `verify-${slug(sc.id)}-${slug(vp)}.png`;
+    fs.writeFileSync(path.join(out, e.shot), buf);
+    if (flat(buf)) bad('pagina-en-blanco', 'la captura es de un solo color');
+    const ref = sc.reference?.[vp];
+    if (ref) {
+      const boxes = [];
+      for (const m of mask) for (const l of await m.all()) { const b = await l.boundingBox(); if (b) boxes.push(b); }
+      e.reference = { file: ref, ...compare(buf, path.resolve(taskDir, ref), path.join(out, `diff-${slug(sc.id)}-${slug(vp)}.png`), sc, boxes, preset.deviceScaleFactor || 1) };
+      if (!e.reference.ok) bad('referencia', e.reference.why);
+    }
+  } catch (err) {
+    bad('ejecucion', first(err));
+    if (!e.shot) {
+      e.shot = `verify-${slug(sc.id)}-${slug(vp)}.png`;
+      await page.screenshot({ path: path.join(out, e.shot) }).catch(() => { e.shot = null; });
+    }
+  } finally {
+    await ctx.close();
+  }
+  return e;
+}
+
+async function settle0(page) { // after steps: do not scroll, it would close menus
+  await page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
+  await page.waitForTimeout(200);
+}
+
+function imageScreen(sc) { // Flutter golden, PDF page, e-mail: a PNG that the task's own command just rendered
+  const e = { id: sc.id, viewport: 'image', path: sc.file, ac: sc.ac || [], problems: [], warnings: [], checks: [], shot: null };
+  try {
+    const buf = fs.readFileSync(path.resolve(root, sc.file));
+    e.shot = `verify-${slug(sc.id)}-image.png`;
+    fs.writeFileSync(path.join(out, e.shot), buf);
+    if (flat(buf)) e.problems.push({ rule: 'pagina-en-blanco', detail: 'la imagen es de un solo color' });
+    if (sc.reference?.image) {
+      e.reference = { file: sc.reference.image, ...compare(buf, path.resolve(taskDir, sc.reference.image), path.join(out, `diff-${slug(sc.id)}-image.png`), sc, [], 1) };
+      if (!e.reference.ok) e.problems.push({ rule: 'referencia', detail: e.reference.why });
+    }
+  } catch (err) { e.problems.push({ rule: 'ejecucion', detail: first(err) }); }
+  return e;
+}
+
+const screens = [];
+const jobs = [];
+for (const sc of contract.screens) {
+  if (sc.kind === 'image') screens.push(imageScreen(sc));
+  else for (const vp of sc.viewports || ['desktop', 'mobile']) jobs.push([sc, vp]);
+}
+if (jobs.length) {
+  const browser = await chromium.launch({ headless: true });
+  // a few contexts at a time; order of the results stays that of the contract
+  const res = new Array(jobs.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(job.parallel || 3, jobs.length) }, async () => {
+    while (next < jobs.length) { const i = next++; res[i] = await webScreen(browser, ...jobs[i]); }
+  }));
+  screens.push(...res);
+  await browser.close();
+}
+for (const s of screens) s.ok = !s.problems.length && !!s.shot;
+const ok = screens.length > 0 && screens.every((s) => s.ok);
+fs.writeFileSync(job.result, JSON.stringify({ ok, screens }, null, 2));
+process.exit(ok ? 0 : 1);

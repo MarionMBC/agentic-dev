@@ -27,7 +27,7 @@ Estado SPEC de una tarea agentic-dev, o cuando un pedido es ambiguo y hay que fi
 ## Objetivo            (1-3 frases: qué cambia para el usuario)
 ## Requisitos          (R1, R2... verificables, sin "debería ser rápido")
 ## Alcance / Fuera de alcance
-## Criterios de aceptación   (AC1..n en formato Dado/Cuando/Entonces; cada AC dice cómo se verifica: test, e2e, visual, manual)
+## Criterios de aceptación   (AC1..n en formato Dado/Cuando/Entonces; cada AC dice cómo se verifica: test, e2e, visual, manual. Los visuales van además en `visual-spec.json`: `agentic-dev visual --task T --init`)
 ## Restricciones        (compatibilidad, versiones, performance, seguridad, convenciones del repo)
 ## Edge cases           (vacío, null, límites, concurrencia, permisos, red caída, i18n)
 ## Riesgos              (qué puede romperse + mitigación)

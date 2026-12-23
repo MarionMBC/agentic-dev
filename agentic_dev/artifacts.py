@@ -98,7 +98,9 @@ def build(root: Path, task_id: str) -> Path:
     for step, label in ([] if research else [("REVIEW", "code review"), ("VISUAL_QA", "UI review"), ("DOCS", "documentación")]):
         passed = any(h["from"] == step and h["to"] not in ("FIX", "BLOCKED") for h in st["history"])
         if step in st["skipped"]:
-            qg.append(f"- – {label}: omitido — {st['skipped'][step]}")
+            unseen = step == "VISUAL_QA" and v["tested"] and not v["verified"]
+            qg.append(f"- – {label}: omitido — {st['skipped'][step]}"
+                      + (" — el cambio se ve y NO se verificó en pantalla" if unseen else ""))
         else:
             qg.append(f"- {'✓' if passed else '?'} {label}: {'completado' if passed else 'no completado'}")
     qg.append(f"- ✓ artifact generado: {now_iso()}")

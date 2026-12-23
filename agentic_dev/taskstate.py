@@ -108,6 +108,8 @@ def new_task(root: Path, title: str, request: str, ui: bool | None = None, kind:
           "limits": _limits(root), "verification": {"implemented": False, "tested": False, "verified": False}}
     if kind == "research":  # code tasks keep no kind: panel.py classifies them fix/feature by title
         st["kind"] = "research"
+    else:
+        st["visual_gate"] = 1  # tasks created before 2.6 have no contract and keep the old rules
     (d / "request.md").write_text(f"# Solicitud original\n\n{request}\n", encoding="utf-8")
     st["history"].append({"at": now_iso(), "from": None, "to": "DISCOVER", "note": "tarea creada"})
     (d / "state.json").write_text(json.dumps(st, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -134,6 +136,7 @@ def advance(root: Path, task_id: str, note: str = "") -> dict:
     if cur == "SPEC" and not (task_dir(root, task_id) / "spec.md").exists():
         raise TransitionError("falta spec.md: Spec before implementation")
     research = st.get("kind") == "research"
+    unseen = _check_visual(root, st, cur)
     if research:
         _check_research_step(task_dir(root, task_id), cur)
     pipe = pipeline_of(st)
@@ -148,11 +151,35 @@ def advance(root: Path, task_id: str, note: str = "") -> dict:
     if cur == tested:
         st["verification"]["tested"] = True
     # code: skipping VISUAL_QA still counts as verified; research: skipping COMPUTE does not (no experiments)
-    if (cur == verified and not (research and verified in st["skipped"])) or (not research and pipe[pipe.index(cur) + 1] == verified and verified in st["skipped"]):
+    if unseen:  # visible change without visual evidence: tested, never "verified"
+        st["verification"]["verified"] = False
+    elif (cur == verified and not (research and verified in st["skipped"])) or (not research and pipe[pipe.index(cur) + 1] == verified and verified in st["skipped"]):
         st["verification"]["verified"] = True
     _log(st, cur, nxt, note)
     save(root, st)
     return st
+
+
+def _check_visual(root: Path, st: dict, cur: str) -> bool:
+    """Contract before code, evidence before leaving VISUAL_QA. True = VISUAL_QA was skipped over a visible change."""
+    from . import visual_contract as vc
+    if not st.get("visual_gate"):
+        return False
+    skipped = "VISUAL_QA" in st["skipped"]
+    if skipped:
+        return PIPELINE.index(cur) >= PIPELINE.index("SECURITY") and vc.required(root, st)
+    d = task_dir(root, st["id"])
+    if cur == "PLAN" and st.get("ui") is True:
+        _, errs = vc.load(d)
+        if errs:
+            raise TransitionError("el cambio se ve y falta acordar cómo debe verse antes de programar:\n- " + "\n- ".join(errs))
+        if not st.get("visual_contract"):
+            vc.seal(st, d)
+    if cur == "VISUAL_QA" and vc.required(root, st):
+        errs = vc.gate_problems(root, st, d)
+        if errs:
+            raise TransitionError("VISUAL_QA sin evidencia válida:\n- " + "\n- ".join(errs).replace("<T>", st["id"]))
+    return False
 
 
 def _check_research_step(d: Path, cur: str) -> None:
@@ -169,11 +196,18 @@ def _check_research_step(d: Path, cur: str) -> None:
                                   "OBSTRUCCIÓN, PARCIAL o ABIERTO")
 
 
-def skip(root: Path, task_id: str, step: str, reason: str) -> dict:
+def skip(root: Path, task_id: str, step: str, reason: str, no_visible_change: bool = False) -> dict:
     st = load(root, task_id)
     step = step.upper()
     if step not in SKIPPABLE or step not in pipeline_of(st) + ["SECURITY_MANUAL"]:
         raise TransitionError(f"{step} no se puede omitir (solo {', '.join(sorted(SKIPPABLE))})")
+    if step == "VISUAL_QA" and st.get("visual_gate"):
+        from . import visual_contract as vc
+        if vc.required(root, st) and not no_visible_change:
+            files = vc.ui_changes(root, st)
+            raise TransitionError("VISUAL_QA no se omite: " + (f"el diff toca UI ({', '.join(files[:6])})" if files else
+                                  "la tarea se creó con --ui") + ". Si de verdad nada cambia en pantalla, --no-visible-change: "
+                                  "se omite, pero la tarea no queda como VERIFICADA")
     st["skipped"][step] = reason
     save(root, st)
     return st

@@ -25,18 +25,25 @@ def _reachable(url: str) -> bool:
         return getattr(e, "code", 0) and e.code < 500
 
 
-def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
-            dev_command: str | None = None, start: bool = False, ready_timeout: int = 120, full: bool = False,
-            selector: str | None = None, a11y: str = "report", lighthouse: str = "off",
-            lighthouse_min: dict | None = None) -> dict:
+def with_server(root: Path, out_dir: Path, label: str, url: str | None, dev_command: str | None, start: bool, run,
+                ready_timeout: int = 120, existing: str | None = None, strict: bool = True) -> tuple[dict, dict]:
+    """Make sure the app answers (starting `dev_command` if asked), call `run(url)`, tear the server down.
+    Returns (info, result). `strict`: a server this run did not start is only accepted with a reason in `existing`,
+    because it may be another app or an old build."""
     server = None
     log_path = out_dir / f"{label}-devserver.log"
-    info: dict = {"label": label, "started_server": False}
+    info: dict = {"started_server": False}
     try:
-        if start and dev_command and url and _reachable(url):
+        up = bool(url) and bool(_reachable(url))
+        if up and strict and not existing:
+            return info, {"ok": False, "usage": True, "error": f"{url} ya respondía antes de arrancar: puede ser otra app o un build "
+                          "viejo. Apágalo y usa --start, o declara --existing \"<cómo sabes que sirve este código>\""}
+        if up and strict:
+            info["existing_server"] = existing
+        elif up and start and dev_command:
             # something already answers there: may be ANOTHER app on the same port — say so in the evidence
             info["warning"] = f"{url} ya respondía antes de arrancar: se usó el servidor existente (confirmar que es esta app)"
-        if start and dev_command and (not url or not _reachable(url)):
+        if start and dev_command and not up:
             logf = open(log_path, "w", encoding="utf-8", errors="replace")
             kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
             server = subprocess.Popen(dev_command, cwd=root, shell=True, stdout=logf, stderr=subprocess.STDOUT,
@@ -53,11 +60,24 @@ def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[
                     break
                 if server.poll() is not None:
                     break
-                time.sleep(1.5)
+                time.sleep(0.5)
         if not url or not _reachable(url):
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:] if log_path.exists() else ""
-            return {**info, "ok": False, "error": f"app no alcanzable ({url or 'URL desconocida'})", "server_log_tail": redact(tail)}
-        cmd = ["node", str(VISUAL_DIR / "shot.mjs"), "--url", url, "--out", str(out_dir), "--label", label,
+            return info, {"ok": False, "error": f"app no alcanzable ({url or 'URL desconocida'})", "server_log_tail": redact(tail)}
+        info["url"] = url
+        return info, run(url)
+    finally:
+        if server:
+            kill_tree(server)
+            logf.close()
+
+
+def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[str], viewports: list[str],
+            dev_command: str | None = None, start: bool = False, ready_timeout: int = 120, full: bool = False,
+            selector: str | None = None, a11y: str = "report", lighthouse: str = "off",
+            lighthouse_min: dict | None = None) -> dict:
+    def run(live: str) -> dict:
+        cmd = ["node", str(VISUAL_DIR / "shot.mjs"), "--url", live, "--out", str(out_dir), "--label", label,
                "--paths", ",".join(paths), "--viewports", ",".join(viewports)]
         if full:
             cmd.append("--full")
@@ -71,11 +91,11 @@ def capture(root: Path, out_dir: Path, url: str | None, label: str, paths: list[
         except Exception:
             summary = {"ok": False, "error": redact((p.stdout + p.stderr)[-1500:])}
         if lighthouse in ("report", "strict") and summary.get("pages"):
-            _lighthouse(url, out_dir, label, summary, lighthouse, lighthouse_min)
-        return {**info, "url": url, **summary}
-    finally:
-        if server:
-            kill_tree(server)
+            _lighthouse(live, out_dir, label, summary, lighthouse, lighthouse_min)
+        return summary
+
+    info, res = with_server(root, out_dir, label, url, dev_command, start, run, ready_timeout, strict=False)
+    return {"label": label, **info, **res}
 
 
 def _lighthouse(url: str, out_dir: Path, label: str, summary: dict, mode: str, minimums: dict | None) -> None:
@@ -125,7 +145,7 @@ def visual_markdown(results: list[dict]) -> str:
                 a11y_cell = ("ERROR axe" if pg.get("a11yError")
                              else str(pg.get("a11ySerious", "-")) + "/" + str(pg.get("a11yTotal", "-")))
                 lh_cell = f"{_lh_cell(pg)} | " if lh else ""
-                lines.append(f"| {pg['vp']} | {pg['path']} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
+                lines.append(f"| {pg['vp']} | {pg['path']}{' ⚠ terminó en ' + pg['landed'] if pg.get('landed') else ''} | {'✓' if pg['ok'] else '✗'} | {pg['consoleErrors']} | {pg['pageErrors']} | "
                              f"{pg['httpErrors']} | {pg['overflow']} | {a11y_cell} | {lh_cell}"
                              f"{pg.get('shot') or pg.get('navErr')} |")
             lines.append("")

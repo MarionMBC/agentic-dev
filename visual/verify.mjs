@@ -23,13 +23,16 @@ const POLL = 5000;
 const redact = (s) => String(s).replace(/([?&][\w.-]*(?:token|key|auth|signature|sig|code|secret|password|credential)[\w.-]*=)[^&#\s»]+/gi, '$1***');
 // values typed from environment variables never reach the evidence, wherever the page echoes them
 const secrets = [...(contract.setup || []), ...contract.screens.flatMap((s) => s.steps || [])]
-  .map((s) => s.fill?.env && process.env[s.fill.env]).filter((x) => x && x.length > 2);
+  .map((s) => s.fill?.env && process.env[s.fill.env]).filter((x) => x && x.length > 2)
+  .flatMap((x) => [x, x.trim(), x.replace(/\s+/g, ' '), encodeURIComponent(x), encodeURIComponent(x).replace(/%20/g, '+')])
+  .sort((p, q) => q.length - p.length);
+const clean = (t) => secrets.reduce((acc, x) => acc.split(x).join('***'), redact(t)); // always before cutting the text
 const scrub = (v) => {
-  if (typeof v === 'string') return secrets.reduce((t, x) => t.split(x).join('***'), redact(v));
+  if (typeof v === 'string') return clean(v);
   if (Array.isArray(v)) return v.map(scrub);
   return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)])) : v;
 };
-const first = (e) => redact(e.message.split('\n')[0]).slice(0, 300);
+const first = (e) => clean(e.message.split('\n')[0]).slice(0, 300);
 const slug = (s) => String(s).replace(/[^\w-]+/g, '_');
 
 async function settle(page) {
@@ -96,8 +99,9 @@ const CHECKS = {
   hidden: async (page, v) => ((await page.locator(v).filter({ visible: true }).count()) ? `«${v}» se ve y no debería` : null),
   text: async (page, v) => {
     const got = norm(await (await one(page, v.selector)).innerText());
-    if (v.equals !== undefined) return got === norm(v.equals) ? null : `«${v.selector}» dice «${got.slice(0, 160)}», se espera «${v.equals}»`;
-    return got.includes(norm(v.contains)) ? null : `«${v.selector}» dice «${got.slice(0, 160)}», no contiene «${v.contains}»`;
+    const say = clean(got).slice(0, 160);
+    if (v.equals !== undefined) return got === norm(v.equals) ? null : `«${v.selector}» dice «${say}», se espera «${v.equals}»`;
+    return got.includes(norm(v.contains)) ? null : `«${v.selector}» dice «${say}», no contiene «${v.contains}»`;
   },
   value: async (page, v) => {
     const got = await (await one(page, v.selector)).inputValue();
@@ -207,7 +211,7 @@ async function webScreen(browser, sc, vp) {
   };
   try {
     if (contract.setup && !sc.anonymous) for (const s of contract.setup) await step(page, s);
-    page.on('console', (m) => m.type() === 'error' && noise('consola', redact(m.text()).slice(0, 300)));
+    page.on('console', (m) => m.type() === 'error' && noise('consola', clean(m.text()).slice(0, 300)));
     page.on('pageerror', (x) => noise('excepcion', first(x)));
     page.on('response', (r) => r.status() >= 400 && noise('http', `${r.status()} ${redact(r.url())}`));
     page.on('requestfailed', (r) => r.failure()?.errorText !== 'net::ERR_ABORTED' && noise('red', `${r.failure()?.errorText} ${redact(r.url())}`));
@@ -216,10 +220,11 @@ async function webScreen(browser, sc, vp) {
     e.status = resp?.status() ?? null;
     if (e.status >= 400) bad('http', `la página respondió ${e.status}`);
     await settle(page);
-    const where = (u) => u.pathname.replace(/(.)\/$/, '$1') + (u.hash.startsWith('#/') ? u.hash.split('?')[0].replace(/(..)\/$/, '$1') : ''); // hash routers
+    const where = (u) => u.pathname.replace(/(.)\/$/, '$1') + (/^#\/[^?]/.test(u.hash) ? u.hash.split('?')[0].replace(/(..)\/$/, '$1') : ''); // hash routers
     const landed = where(new URL(page.url()));
     const want = where(new URL(sc.final_path || target, job.url));
     if (landed !== want) bad('redireccion', `se pidió ${want} y terminó en ${landed}`);
+    if (sc.steps?.length) await page.evaluate(() => { window.__before = new WeakSet([...document.querySelectorAll('*')].filter((x) => x.checkVisibility({ opacityProperty: true, visibilityProperty: true }))); });
     for (const s of sc.steps || []) await step(page, s);
     if (sc.steps?.length) await settle0(page);
     const until = Date.now() + POLL;
@@ -228,8 +233,7 @@ async function webScreen(browser, sc, vp) {
     await page.evaluate(() => scrollTo(0, 0));
 
     const ignore = (sc.layout_ignore || []).map((x) => x.selector);
-    const interacted = !!sc.steps?.length;
-    const found = await page.evaluate(auditPage, { ignore, mode: 'full', interacted });
+    const found = await page.evaluate(auditPage, { ignore, mode: 'full', hide: secrets });
     const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (over > 1) bad('desborde-horizontal', `la página es ${over}px más ancha que la pantalla`);
 
@@ -258,36 +262,46 @@ async function webScreen(browser, sc, vp) {
       if (!e.reference.ok) bad('referencia', e.reference.why);
     }
     // last, because scrolling can close menus: what is painted further down, in the page and in its scrolling panels
-    const painted = async () => found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted', interacted }));
+    const painted = async () => found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted', hide: secrets }));
     const [height, vh] = await page.evaluate(() => [document.documentElement.scrollHeight, innerHeight]);
-    for (let y = vh; y < Math.min(height, vh * 15); y += vh) {
+    const partial = (name, total, seen) => e.warnings.push({ rule: 'revisado-por-muestras', detail: `${name}: ${total}px de contenido, se revisaron ${seen} tramos (inicio, intermedios y final)` });
+    const stops = (view, total, max) => { // scroll positions after the first one; evenly spread when there are too many
+      const n = Math.ceil(total / view) - 1;
+      if (n <= max) return Array.from({ length: Math.max(0, n) }, (_, i) => (i + 1) * view);
+      return Array.from({ length: max }, (_, i) => Math.round(((i + 1) * (total - view)) / max));
+    };
+    const tall = stops(vh, height, 20);
+    if (height > vh * 21) partial('la página', height, tall.length + 1);
+    for (const y of tall) {
       await page.evaluate((to) => scrollTo(0, to), y);
       await painted();
     }
     await page.evaluate(() => scrollTo(0, 0));
-    const panels = await page.evaluate(() => {
+    const panels = await page.evaluate((skip) => {
       const list = [...document.querySelectorAll('body *')].filter((el) => /auto|scroll/.test(getComputedStyle(el).overflowY)
-        && el.scrollHeight > el.clientHeight + 20 && el.clientHeight > 40 && el.checkVisibility());
+        && el.scrollHeight > el.clientHeight + 20 && el.clientHeight > 40 && el.checkVisibility()
+        && !skip.some((q) => { try { return el.closest(q); } catch { return false; } }));
       window.__panels = list;
       return list.map((el) => ({ h: el.clientHeight, total: el.scrollHeight, big: el.clientHeight > innerHeight * 0.4, name: el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}` }));
-    });
+    }, ignore);
     e.extra = [];
-    for (const [i, p] of panels.slice(0, 10).entries()) {
+    for (const [i, p] of panels.slice(0, 20).entries()) {
       const to = (y) => page.evaluate(([k, v]) => { window.__panels[k].scrollIntoView({ block: 'nearest' }); window.__panels[k].scrollTop = v; }, [i, y]);
-      for (let y = p.h, n = 1; y < p.total; y += p.h, n++) {
-        if (n > 15) { bad('zona-sin-revisar', `${p.name} tiene ${p.total}px de contenido con desplazamiento propio: dividir la pantalla con steps`); break; }
+      const at = stops(p.h, p.total, 6);
+      if (p.total > p.h * 7) partial(p.name, p.total, at.length + 1);
+      for (const [n, y] of at.entries()) {
         await to(y);
         await page.waitForTimeout(120);
         await painted();
-        if (p.big) {
-          const f = `verify-${slug(sc.id)}-${slug(vp)}-panel${i + 1}-${n}.png`;
+        if (p.big && e.extra.length < 12) {
+          const f = `verify-${slug(sc.id)}-${slug(vp)}-panel${i + 1}-${n + 1}.png`;
           await page.screenshot({ path: path.join(out, f), animations: 'disabled', caret: 'hide' });
           e.extra.push(f);
         }
       }
       await to(0);
     }
-    if (panels.length > 10) bad('zona-sin-revisar', `${panels.length} zonas con desplazamiento propio, se revisan 10`);
+    if (panels.length > 20) e.warnings.push({ rule: 'zona-sin-revisar', detail: `${panels.length} zonas con desplazamiento propio, se revisaron 20` });
     const seen = new Set();
     for (const f of found) {
       const k = f.rule + f.selector + f.detail;
@@ -347,5 +361,7 @@ if (jobs.length) {
 }
 for (const s of screens) s.ok = !s.problems.length && !!s.shot;
 const ok = screens.length > 0 && screens.every((s) => s.ok);
-fs.writeFileSync(job.result, JSON.stringify({ ok, screens: scrub(screens) }, null, 2));
+fs.writeFileSync(job.result, JSON.stringify({
+  ok, screens: screens.map((s) => ({ ...s, problems: scrub(s.problems), warnings: scrub(s.warnings), checks: scrub(s.checks) })),
+}, null, 2));
 process.exit(ok ? 0 : 1);

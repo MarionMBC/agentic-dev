@@ -1,7 +1,7 @@
 // Runs INSIDE the page (page.evaluate). Pure geometry over the rendered DOM: finds what a screenshot reviewer misses
 // (text cut, covered or printed over other text, broken images, blank page, leaked placeholders).
 // Returns [{rule, severity: 'error'|'warn', selector, detail}]. Coordinates are CSS pixels.
-export function auditPage({ ignore = [], mode = 'full', interacted = false } = {}) {
+export function auditPage({ ignore = [], mode = 'full', hide = [] } = {}) {
   const up = (e) => e.parentElement || (e.getRootNode() instanceof ShadowRoot ? e.getRootNode().host : null);
   const out = [];
   const seen = new Set();
@@ -67,7 +67,7 @@ export function auditPage({ ignore = [], mode = 'full', interacted = false } = {
   collect(document.body, false);
   for (const [n, shadow] of nodes) {
     const el = n.parentElement;
-    const txt = n.data.trim();
+    const txt = hide.reduce((t, x) => t.split(x).join('***'), n.data.trim());
     if (!txt || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/.test(el.tagName)) continue;
     if (ignored(el) || !shown(el) || srOnly(el)) continue;
     const range = document.createRange();
@@ -158,9 +158,11 @@ export function auditPage({ ignore = [], mode = 'full', interacted = false } = {
     for (let e = el; e; e = up(e)) {
       const s = cs(e);
       if (e.matches('dialog,[popover],[role=dialog],[role=menu],[role=listbox],[role=tooltip]')) return true;
-      if (interacted && s.position === 'absolute' && s.zIndex !== 'auto') return true;
+      // a menu or popover that the steps opened (verify.mjs notes what was visible before them)
+      if (window.__before && !window.__before.has(e) && s.position === 'absolute') return true;
       if (/fixed|sticky/.test(s.position)) {
         const r = e.getBoundingClientRect();
+        if (el.getBoundingClientRect().bottom > r.bottom + 1) return true; // a menu hanging from the header
         return !(mode === 'full' && scrollY === 0 && r.top <= 1 && r.height < innerHeight * 0.4);
       }
     }
@@ -203,8 +205,8 @@ export function auditPage({ ignore = [], mode = 'full', interacted = false } = {
       const area = Math.max(0, rr - l) * Math.max(0, bt - t);
       if (area < 0.25 * Math.min(a.r.width * a.r.height, b.r.width * b.r.height)) continue;
       const x = (l + rr) / 2;
-      const y = (t + bt) / 2;
-      if (visibleAt(a.el, x, y) && visibleAt(b.el, x, y)) {
+      // both visible at two heights: on the edge of a clipped list one point can touch both without any overlap
+      if ([0.25, 0.75].every((k) => visibleAt(a.el, x, t + (bt - t) * k) && visibleAt(b.el, x, t + (bt - t) * k))) {
         add('texto-encimado', floats(a.el) || floats(b.el) ? 'warn' : 'error', b.el, `«${b.txt.slice(0, 40)}» se imprime sobre «${a.txt.slice(0, 40)}» (${sel(a.el)})`);
       }
     }

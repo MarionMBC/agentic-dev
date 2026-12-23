@@ -39,7 +39,9 @@ CVPR 2026). Por eso `task advance` solo sale de VISUAL_QA con evidencia comproba
    levantado se rechaza salvo `--existing "<cómo sabes que sirve este código>"`.
 3. `agentic-dev visual --task T --judge`: un worker que no vio la implementación abre cada captura (lo prueba con códigos
    de control) y busca en qué no coincide con lo pedido. FAIL → FIX.
-4. `task advance T`. Cualquier cambio de código posterior invalida la evidencia: verificar y juzgar otra vez.
+4. `task advance T`. La evidencia tiene que seguir vigente al cerrar: cualquier cambio de código posterior
+   obliga a verificar y juzgar otra vez. Por eso, antes de VISUAL_QA: subir la versión, integrar la rama base y terminar los
+   arreglos de review. README, CHANGELOG y `docs/` no la invalidan (salvo que el repo sea un sitio de documentación).
 
 Prohibido para pasar: aflojar tolerancias, agregar `mask`/`layout_ignore`/`allow` para tapar un fallo, reemplazar la
 referencia por una captura del resultado, o `--reseal` porque el código no llega. `--reseal --reason` es para cuando

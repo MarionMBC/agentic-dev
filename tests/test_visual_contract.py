@@ -293,6 +293,8 @@ def test_resume_cannot_jump_the_gate_nor_keep_old_levels(repo):
     ("src/pages/tests/index.vue", "", True), ("src/locales/es.json", "{}", True),
     ("src/sum.js", "export const a = (b) => b < 3 && b > 1", False), ("src/Repo.php", "<?php class A {}", False),
     ("tests/a.tsx", "", False), ("packages/ui/tests/a.html", "", False), ("src/a.test.tsx", "", False), ("lib/api.dart", "class A {}", False),
+    ("app/User.php", "<?php /** @var array<string, mixed> */ class A {}", False), ("src/g.ts", "const f = <T>(x: T) => (<any>x).y", False),
+    ("backend/tests/fixtures/mail.html", "", False), ("src/test/resources/a.html", "", False),
 ])
 def test_what_counts_as_ui(repo, name, text, ui):
     tid, _ = new(repo, ui=None)
@@ -307,6 +309,27 @@ def test_unresolvable_base_is_not_a_clean_diff(repo):
     assert vc.required(repo, st)
     git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD")
     assert not vc.required(repo, st)
+
+
+def test_local_commits_of_others_are_not_this_task(repo):
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (repo / "index.html").write_text("de otra persona", encoding="utf-8")
+    git(repo, "commit", "-qam", "ajeno")
+    tid, _ = new(repo, ui=None)
+    (repo / "api.py").write_text("x = 1", encoding="utf-8")
+    assert vc.ui_changes(repo, {**taskstate.load(repo, tid), "branch_base": "main"}) == []
+
+
+def test_fingerprint_sees_uncommitted_changes_in_a_nested_repository(repo):
+    sub = repo / "sub"
+    sub.mkdir()
+    git(sub, "init", "-q")
+    (sub / "a.css").write_text("x", encoding="utf-8")
+    git(sub, "add", "-A")
+    git(sub, "commit", "-qm", "s")
+    a = vc.fingerprint(repo)
+    (sub / "a.css").write_text("y", encoding="utf-8")
+    assert a != vc.fingerprint(repo)
 
 
 def test_fingerprint_without_git_help_and_across_a_monorepo(repo, tmp_path):
@@ -374,7 +397,13 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
         "hash": page("<h1>Hola</h1><script>location.hash='#/login'</script>"),
         "panel": page(f"<h1>Hola</h1><main style='height:500px;overflow:auto'><div style='height:2000px'>x</div>{over}</main>"),
         "nav": page("<h1 style='margin:0'>Hola</h1><header style='position:fixed;top:0;left:0;right:0;height:50px;background:#fff'></header>"),
-        "clave": page("<h1>Hola</h1><input id=c>"),
+        "s3creto-largo": page("<h1>Hola</h1><input id=c oninput=\"console.error('x'.repeat(290) + this.value + encodeURIComponent(this.value))\">"),
+        "raiz": page("<h1>Hola</h1><script>location.hash='#/'</script>"),
+        "lista": page("<h1>Hola</h1><main style='height:500px;overflow:auto'>" + "<p>fila</p>" * 900 + "</main>"
+                      + "<div style='height:60px;overflow:auto;width:90px'><p>uno</p><p>dos</p><p>tres</p></div>" * 12),
+        "menu": page("<header style='position:fixed;top:0;left:0;right:0;height:40px;background:#fff'><button id=b onclick=\"m.hidden=false\">Menú</button>"
+                     "<ul id=m hidden style='position:absolute;top:40px;left:0;margin:0;background:#fff'><li>Uno</li><li>Dos</li><li>Tres</li></ul></header>"
+                     "<h1 style='margin:44px 0 0'>Hola</h1><p>Texto</p>"),
         "bien": page("<header style='position:sticky;top:0;background:rgba(255,255,255,.4)'>Menú principal</header><h1>Hola</h1>"
                      "<aside style='position:fixed;right:0;top:0;width:300px;transform:translateX(100%)'>Panel cerrado</aside>"
                      "<div id=alto style='height:2600px'>" + "<p>Pan nan con ajo</p>" * 60 + "</div>", "body{overflow-x:hidden}"),
@@ -384,8 +413,9 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
     for n, h in pages.items():
         (repo / f"{n}.html").write_text(h, encoding="utf-8")
         screens.append({"id": n, "path": f"/{n}.html" + ("#/clientes" if n == "hash" else ""), "viewports": ["desktop"], "expect": exp})
+    screens[6]["steps"] = [{"click": "#b"}]
     screens[3].update(steps=[{"fill": {"selector": "#c", "env": "CLAVE_E2E"}}], expect=[{"value": {"selector": "#c", "equals": "otra"}}])
-    screens[4]["expect"] = [{"visible": "#alto"}]
+    screens[7]["expect"] = [{"visible": "#alto"}]
     tid, td = new(repo)
     c = contract(td)
     c["screens"] = screens
@@ -395,8 +425,12 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
     rules = {n: {p["rule"] for p in s["problems"]} for n, s in got.items()}
     assert "redireccion" in rules["hash"] and "texto-encimado" in rules["panel"] and rules["nav"], rules
     assert got["panel"]["extra"] and set(got["panel"]["extra"]) <= set(ev["shots"])
-    assert "expectativa" in rules["clave"] and "s3creto" not in (td / vc.EVIDENCE).read_text(encoding="utf-8")
-    assert got["bien"]["ok"], got["bien"]["problems"]
+    secret = got.pop("s3creto-largo")  # a screen named like the secret keeps its name; its texts do not show it, cut or encoded
+    texts = json.dumps([secret["problems"], secret["warnings"], secret["checks"]])
+    assert {"expectativa", "consola"} <= {p["rule"] for p in secret["problems"]} and "s3c" not in texts and secret["shot"] in ev["shots"]
+    for ok in ("bien", "raiz", "lista", "menu"):
+        assert got[ok]["ok"], (ok, got[ok]["problems"])
+    assert any(w["rule"] == "revisado-por-muestras" for w in got["lista"]["warnings"]) and len(got["lista"]["extra"]) <= 12
 
 
 @browser

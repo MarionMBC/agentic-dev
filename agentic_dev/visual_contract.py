@@ -30,16 +30,22 @@ UI_EXT = {".html", ".htm", ".css", ".scss", ".sass", ".less", ".styl", ".tsx", "
 UI_NAME = re.compile(r"\.blade\.php$|\.component\.[jt]s$|(^|/)tailwind\.config\.|(^|/)(content|pages|posts|blog)/.*\.md$|"
                      r"(^|/)(locales?|i18n|l10n|lang|translations?)/.*\.(json|ya?ml|arb|php|po|js|ts)$|\.arb$", re.IGNORECASE)
 # files whose extension does not tell: what they contain does
+_VIEW_JS = r"\btemplate(Url)?\s*:|\bstyled[.(]|\b(css|html)`|innerHTML|\bcreateElement\("
 UI_SNIFF = {
-    ".js": r"(return|=>|\(|=)\s*\(?\s*<[A-Za-z>][^\n]*|\btemplate(Url)?\s*:|\bstyled[.(]|\b(css|html)`|innerHTML|createElement\(",
-    ".php": r"</?[a-z][\w-]*[^\n]*>", ".dart": r"\bWidget\s+build\(|extends\s+\w*(Widget|State<)|package:flutter/(material|cupertino|widgets)|ThemeData",
+    ".js": r"(return|=>|\(|=)\s*\(?\s*<[A-Za-z>][^\n]*|" + _VIEW_JS,
+    ".ts": _VIEW_JS,  # no JSX in .ts: `<T>(x: T) =>` and `<any>req` are types
+    ".php": r"</?(html|body|head|div|span|p|h[1-6]|a|table|t[rdh]|form|input|button|label|select|ul|ol|li|img|section|main|nav|header"
+            r"|footer|style|script|br|strong|em)\b[^\n]*>",
+    ".dart": r"\bWidget\s+build\(|extends\s+\w*(Widget|State<)|package:flutter/(material|cupertino|widgets)|ThemeData",
     ".swift": r"\bimport\s+(SwiftUI|UIKit)", ".kt": r"@Composable|setContentView",
 }
-UI_SNIFF.update({e: UI_SNIFF[".js"] for e in (".ts", ".mjs", ".cjs", ".mts")})
+UI_SNIFF.update({".mjs": UI_SNIFF[".js"], ".cjs": UI_SNIFF[".js"], ".mts": UI_SNIFF[".ts"]})
+_COMMENT = re.compile(r"/\*.*?\*/|^\s*(//|#(?!\[)).*$", re.DOTALL | re.MULTILINE)
 _PKG = r"^((apps|packages|libs|services)/[^/]+/)?"
-NOT_UI = re.compile(_PKG + r"(tests?|e2e|coverage|docs?|test_driver|integration_test)/|(^|/)(__tests__|\.agent)/|\.(test|spec|stories)\.\w+$|"
-                    r"_test\.dart$", re.IGNORECASE)
-_DOC = re.compile(r"(^|/)(readme|changelog|contributing|license|security|agents|claude|gemini|notes?)[^/]*\.(md|txt)$|(^|/)docs?/.*\.(md|txt)$",
+# test folders at any depth, unless a router makes them pages (src/pages/tests/index.vue)
+NOT_UI = re.compile(_PKG + r"(coverage|docs?)/|(^|/)(__tests__|e2e|test_driver|integration_test|\.agent)/|"
+                    r"^(?!(.*/)?(pages|app|routes)/(.*/)?tests?/)(.*/)?tests?/|\.(test|spec|stories)\.\w+$|_test\.dart$", re.IGNORECASE)
+_DOC = re.compile(r"(^|/)(readme|changelog|contributing|license|security|agents|claude|gemini|notes?)[^/]*\.(md|txt)$|(^|/)docs?/.*\.(md|txt)$|" + _PKG + r"docs?/",
                   re.IGNORECASE)
 _DOC_SITE = re.compile(r"(^|/)(docusaurus\.config\.\w+|astro\.config\.\w+|mkdocs\.ya?ml|\.vitepress/.*|_config\.yml)$", re.IGNORECASE)
 _WALK_SKIP = {".git", ".agent", "node_modules", ".venv", "venv", "dist", "build", ".next", ".dart_tool", "__pycache__", "target", "vendor"}
@@ -227,7 +233,15 @@ def _tree(top: Path) -> list[str] | None:
         if _git(top, "add", "-A", ".", env=env) is None:
             return None
         out = _git(top, "ls-files", "-s", env=env)
-    return None if out is None else out.splitlines()
+    if out is None:
+        return None
+    rows = []
+    for ln in out.splitlines():
+        name = ln.split("\t", 1)[-1]
+        # submodule or nested repository: git only gives its commit, and it can have uncommitted changes
+        inner = _tree(top / name) if ln.startswith("160000 ") and (top / name / ".git").exists() else None
+        rows += [ln] if inner is None else [r.replace("\t", f"\t{name}/", 1) for r in inner]
+    return rows
 
 
 def _walk(top: Path, names: list[str] | None) -> list[str]:
@@ -265,8 +279,8 @@ def fingerprint(root: Path) -> str:
 
 def _base(root: Path, st: dict) -> tuple[str | None, bool]:
     """(commit the task started from, whether one was recorded). Recorded but unresolvable is not the same as none."""
-    refs = [r for b in (st.get("branch_base"),) if b for r in (b, f"origin/{b}")] + [st.get("git_base")]
-    refs = [r for r in refs if r]
+    branch = st.get("branch_base")
+    refs = [r for r in (branch, st.get("git_base")) if r]
     head = (_git(root, "rev-parse", "HEAD") or "").strip()
     merged = None
     for r in refs:
@@ -274,6 +288,8 @@ def _base(root: Path, st: dict) -> tuple[str | None, bool]:
         if mb and mb != head:
             return mb, True
         merged = merged or mb or None  # equal to HEAD: nothing committed yet, or already merged; keep looking
+    if not merged and branch:  # a base that only exists on the remote; last, because it may lag behind
+        merged = (_git(root, "merge-base", f"origin/{branch}", "HEAD") or "").strip() or None
     return merged, bool(refs)
 
 
@@ -289,7 +305,7 @@ def _looks_ui(root: Path, base: str, name: str) -> bool:
         text = (root / name).read_text(encoding="utf-8", errors="replace")
     except OSError:  # deleted
         text = _git(root, "show", f"{base}:{name}") or ""
-    return re.search(UI_SNIFF[ext], text) is not None
+    return re.search(UI_SNIFF[ext], _COMMENT.sub("", text)) is not None
 
 
 def ui_changes(root: Path, st: dict) -> list[str]:

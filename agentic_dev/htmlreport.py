@@ -128,7 +128,7 @@ def md_to_html(md: str, img_src=lambda s: None) -> str:
             out.append("<pre><code>" + html.escape(_no_ctl("\n".join(buf))) + "</code></pre>")
             i = j + 1
             continue
-        if re.fullmatch(r"<!--.*?-->", s):  # tool markers, not content
+        if re.fullmatch(r"<!--(?:(?!-->).)*-->", s):  # tool markers, not content
             flush()
             i += 1
             continue

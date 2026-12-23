@@ -30,7 +30,7 @@ def _listening() -> set[int]:
     """TCP ports already taken before the dev server starts (empty if the system does not tell)."""
     try:
         txt = subprocess.run(["netstat", "-an"], capture_output=True, text=True, errors="replace", timeout=20).stdout
-        return {int(m.group(1)) for ln in txt.splitlines() if re.search(r"LISTEN", ln)
+        return {int(m.group(1)) for ln in txt.splitlines() if re.search(r"LISTEN|\s(0\.0\.0\.0|\[::\]):0\s", ln)  # translated on some systems
                 and (m := re.search(r"[:.](\d+)\s", ln))}
     except (OSError, subprocess.TimeoutExpired):
         pass

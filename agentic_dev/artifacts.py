@@ -140,7 +140,10 @@ def build(root: Path, task_id: str) -> Path:
     if diffstat:
         out += ["```", diffstat, "```", ""]
     if shots:
-        out += ["## Evidencia visual", "", *[f"![{s}](screenshots/{s})" for s in shots], ""]
+        inner = [s for s in shots if re.match(r"verify-.*-panel\d+-\d+\.png$", s)]  # slices of scrolling zones, for the judge
+        out += ["## Evidencia visual", "", *[f"![{s}](screenshots/{s})" for s in shots if s not in inner], ""]
+        if inner:
+            out += [f"Además, {len(inner)} capturas de zonas con desplazamiento propio en `screenshots/`: las revisa el juez.", ""]
     fixes = [h for h in st["history"] if h["to"] in ("FIX", "BLOCKED")]
     if fixes:
         out += ["## Errores encontrados", "", *[f"- {h['at']} · {h['from']} → {h['to']}: {redact(h['note'])}" for h in fixes], ""]

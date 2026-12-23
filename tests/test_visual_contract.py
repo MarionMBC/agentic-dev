@@ -507,6 +507,14 @@ def test_closed_task_with_an_accepted_skip_keeps_its_level_despite_a_contract(re
     assert "Nivel de evidencia: **VERIFICADO**" in artifacts.build(repo, tid).read_text(encoding="utf-8")
 
 
+def test_report_leaves_panel_slices_to_the_judge(repo):
+    from agentic_dev import artifacts
+    tid, td = passed(repo)
+    (td / "screenshots" / "verify-clientes-desktop-panel1-2.png").write_bytes(b"x")
+    body = artifacts.build(repo, tid).read_text(encoding="utf-8")
+    assert "(screenshots/verify-clientes-desktop.png)" in body and "panel1-2.png" not in body and "1 capturas" in body
+
+
 def test_closed_task_keeps_its_report_when_the_code_moves_on(repo):
     from agentic_dev import artifacts
     tid, _ = passed(repo)

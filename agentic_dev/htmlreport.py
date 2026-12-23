@@ -1,7 +1,7 @@
 """Render a task report.md as one self-contained HTML page, ready to publish as a claude.ai artifact.
 
-No dependencies: a small Markdown subset (headings, lists, code fences, images, links, bold, inline code, quotes,
-paragraphs). Screenshots referenced as `screenshots/x.png` are inlined as data: URIs so the page is one file
+No dependencies: a small Markdown subset (headings, lists, tables, code fences, images, links, bold, inline code,
+quotes, paragraphs). Screenshots referenced as `screenshots/x.png` are inlined as data: URIs so the page is one file
 (artifact pages cannot load remote images). Over the inline budget, images stay as relative paths and the
 screenshots are copied next to the page, to publish as several files.
 """
@@ -29,6 +29,11 @@ blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);colo
 figure{margin:0}img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;display:block;margin:10px 0 4px}
 .cap{color:var(--mut);font-size:.85rem;margin-bottom:18px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
 a{color:inherit}
+.tw{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;font-size:.9rem;min-width:100%}
+th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;overflow-wrap:break-word}th{color:var(--mut);font-weight:600}
+@media (max-width:640px){pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.78rem}
+.tw table,.tw tbody,.tw tr,.tw td{display:block;min-width:0}.tw thead{display:none}.tw tr{border-bottom:1px solid var(--line);padding:8px 0}
+.tw td{border:0;padding:2px 0;overflow-wrap:anywhere}.tw td:empty{display:none}.tw td[data-h]:before{content:attr(data-h) ": ";color:var(--mut)}}
 """
 
 
@@ -80,6 +85,26 @@ def _inline_plain(text: str, img_src) -> str:
     return re.sub(r"\0(\d+)\0", lambda m: figs[int(m.group(1))], t)
 
 
+_SEP = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
+
+
+def _cells(line: str) -> list[str]:
+    s = line.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") and not s.endswith("\\|") else s
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
+
+
+def _table(rows: list[str], img_src) -> str:
+    head, body = _cells(rows[0]), [_cells(r) for r in rows[2:]]
+    th = "".join(f"<th>{_inline(c, img_src)}</th>" for c in head)
+    # data-h: on a phone each row is a small card and every value keeps its column name
+    label = [html.escape(re.sub(r"[`*]", "", _no_ctl(c)), quote=True) for c in head]
+    trs = "".join("<tr>" + "".join(f'<td data-h="{label[k]}">{_inline(c, img_src)}</td>' if k < len(label) and label[k]
+                                   else f"<td>{_inline(c, img_src)}</td>" for k, c in enumerate(r)) + "</tr>" for r in body)
+    return f'<div class="tw"><table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table></div>'
+
+
 def md_to_html(md: str, img_src=lambda s: None) -> str:
     lines, out, i = md.splitlines(), [], 0
     para: list[str] = []
@@ -103,6 +128,18 @@ def md_to_html(md: str, img_src=lambda s: None) -> str:
             out.append("<pre><code>" + html.escape(_no_ctl("\n".join(buf))) + "</code></pre>")
             i = j + 1
             continue
+        if re.fullmatch(r"<!--.*?-->", s):  # tool markers, not content
+            flush()
+            i += 1
+            continue
+        if s.startswith("|") and i + 1 < len(lines) and "|" in lines[i + 1] and _SEP.match(lines[i + 1].strip()):
+            flush()
+            j = i + 2
+            while j < len(lines) and lines[j].strip().startswith("|"):
+                j += 1
+            out.append(_table(lines[i:j], img_src))
+            i = j
+            continue
         m = re.match(r"^(#{1,6})\s+(.*)", s)
         if m:
             flush()
@@ -114,8 +151,12 @@ def md_to_html(md: str, img_src=lambda s: None) -> str:
             tag = "ol" if ordered else "ul"
             items = []
             while i < len(lines) and (re.match(r"^\s*[-*]\s+", lines[i]) or re.match(r"^\s*\d+\.\s+", lines[i])):
-                items.append("<li>" + _inline(re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", lines[i]), img_src) + "</li>")
+                item = [re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", lines[i])]
                 i += 1
+                while i < len(lines) and re.match(r"^\s{2,}(?![-*]\s|\d+\.\s|```|\|)\S", lines[i]):  # wrapped item
+                    item.append(lines[i].strip())
+                    i += 1
+                items.append("<li>" + _inline(" ".join(item), img_src) + "</li>")
             out.append(f"<{tag}>" + "".join(items) + f"</{tag}>")
             continue
         elif s.startswith(">"):

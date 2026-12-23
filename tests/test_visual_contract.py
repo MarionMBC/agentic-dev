@@ -211,7 +211,7 @@ def test_fingerprint_sees_content_not_commits(repo):
     assert before == sorted(p.name for p in (repo / ".git" / "objects").rglob("*"))  # repository untouched
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "n")
-    (repo / "NOTAS.md").write_text("doc", encoding="utf-8")
+    (repo / "README.md").write_text("doc", encoding="utf-8")
     (repo / ".agent" / "x").write_text("doc", encoding="utf-8")
     assert vc.fingerprint(repo) == b
 
@@ -254,7 +254,163 @@ def test_judge_must_prove_it_opened_every_image(repo, monkeypatch):
     assert vc.judge(repo, st, td, None, "none", None)["verdict"] == "PASS" and not vc.gate_problems(repo, st, td)
 
 
+def passed(repo, ui=True):
+    tid, td = new(repo, ui=ui)
+    contract(td)
+    to(repo, tid, "VISUAL_QA")
+    fake_evidence(repo, td)
+    fake_judge(td)
+    taskstate.advance(repo, tid)
+    return tid, td
+
+
+def test_evidence_must_still_hold_when_the_task_closes(repo):
+    tid, td = passed(repo)
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    with pytest.raises(taskstate.TransitionError, match="código cambió"):
+        taskstate.advance(repo, tid)
+    fake_evidence(repo, td)
+    fake_judge(td)
+    (repo / "README.md").write_text("documentación", encoding="utf-8")  # what DOCS is for
+    assert taskstate.advance(repo, tid)["state"] == "ARTIFACT"
+
+
+def test_resume_cannot_jump_the_gate_nor_keep_old_levels(repo):
+    tid, _ = passed(repo)
+    taskstate.block(repo, tid, "x")
+    st = taskstate.resume(repo, tid, "IMPLEMENT", "otra vuelta")
+    assert st["verification"] == {"implemented": False, "tested": False, "verified": False}
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    taskstate.block(repo, tid, "x")
+    with pytest.raises(taskstate.TransitionError, match="sin evidencia vigente"):
+        taskstate.resume(repo, tid, "DOCS", "salto")
+
+
+@pytest.mark.parametrize("name,text,ui", [
+    ("src/App.js", "export default () => <main>hola</main>", True), ("src/x.component.ts", "", True),
+    ("views/x.php", "<?php ?><h1>hola</h1>", True), ("lib/main.dart", "Widget build(BuildContext c) => x;", True),
+    ("public/logo.svg", "<svg/>", True), ("src/content/post.md", "# x", True), ("app/docs/page.tsx", "", True),
+    ("src/pages/tests/index.vue", "", True), ("src/locales/es.json", "{}", True),
+    ("src/sum.js", "export const a = (b) => b < 3 && b > 1", False), ("src/Repo.php", "<?php class A {}", False),
+    ("tests/a.tsx", "", False), ("packages/ui/tests/a.html", "", False), ("src/a.test.tsx", "", False), ("lib/api.dart", "class A {}", False),
+])
+def test_what_counts_as_ui(repo, name, text, ui):
+    tid, _ = new(repo, ui=None)
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(text, encoding="utf-8")
+    assert vc.ui_changes(repo, taskstate.load(repo, tid)) == ([name] if ui else [])
+
+
+def test_unresolvable_base_is_not_a_clean_diff(repo):
+    tid, _ = new(repo, ui=None)
+    st = {**taskstate.load(repo, tid), "branch_base": "develop", "git_base": None}
+    assert vc.required(repo, st)
+    git(repo, "update-ref", "refs/remotes/origin/develop", "HEAD")
+    assert not vc.required(repo, st)
+
+
+def test_fingerprint_without_git_help_and_across_a_monorepo(repo, tmp_path):
+    (repo / "anidado").mkdir()
+    git(repo / "anidado", "init", "-q")  # `git add` refuses this one
+    (repo / "anidado" / "a.js").write_text("1", encoding="utf-8")
+    a = vc.fingerprint(repo)
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    assert a and a != vc.fingerprint(repo)
+    plain = tmp_path / "sin-git"
+    (plain / "web").mkdir(parents=True)
+    a = vc.fingerprint(plain)
+    (plain / "web" / "a.css").write_text("x", encoding="utf-8")
+    assert a and a != vc.fingerprint(plain)
+
+
+def test_fingerprint_covers_sibling_packages(repo):
+    (repo / "apps" / "web").mkdir(parents=True)
+    a = vc.fingerprint(repo / "apps" / "web")
+    (repo / "ui.css").write_text("x", encoding="utf-8")
+    assert a != vc.fingerprint(repo / "apps" / "web")
+
+
+def test_image_screens_only_take_pngs_of_the_repo(repo):
+    _, td = new(repo)
+    for f in (".env", "../fuera.png", "C:/x.png", "/etc/x.png"):
+        (td / vc.SPEC).write_text(json.dumps({"design_source": "sin referencia: prueba automática", "screens": [
+            {"id": "a", "kind": "image", "file": f, "command": "x"}]}), encoding="utf-8")
+        assert any("dentro del repo" in e for e in vc.load(td)[1]), f
+
+
+def test_isolated_worker_cannot_bring_back_a_visual_verdict():
+    from agentic_dev.isolation import _protected
+    assert _protected(".agent/artifacts/TASK-1-x/visual.md", "TASK-1-x")
+    assert not _protected(".agent/artifacts/TASK-1-x/tests.md", "TASK-1-x")
+
+
+def test_judge_only_reads():
+    from agentic_dev.claude_worker import claude_args
+    args = claude_args("m", None, verdict=True, tools="Read")
+    assert args[args.index("--tools") + 1] == "Read" and "--strict-mcp-config" in args
+    assert "--tools" not in claude_args("m", None)
+
+
+def test_port_taken_before_starting_is_not_our_server(repo, site, tmp_path):
+    port = site.rsplit(":", 1)[1]
+    cmd = f"python -c \"import time; print('{site}', flush=True); time.sleep(20)\""
+    _, r = visual.with_server(repo, tmp_path, "x", None, cmd, True, lambda u: {"ok": True})
+    assert not r["ok"] and r["usage"] and port in r["error"]
+
+
+def test_report_renders_tables_wrapped_items_and_hides_markers():
+    from agentic_dev.htmlreport import md_to_html
+    h = md_to_html("<!-- gates -->\n| Gate | Nota |\n|---|---|\n| test | a \\| b <script> |\n\n- uno\n  sigue\n- dos\n\na | b\n")
+    assert "gates --" not in h and "|---" not in h and "<script>" not in h
+    assert '<td data-h="Nota">a | b &lt;script&gt;</td>' in h and "<li>uno sigue</li><li>dos</li>" in h and "<p>a | b</p>" in h
+
+
 # ---------------------------------------------------------------- real browser
+@browser
+def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch):
+    monkeypatch.setenv("CLAVE_E2E", "s3creto-largo")
+    over = "<div style='position:relative;height:40px'><b style='position:absolute'>Subtotal general</b><i style='position:absolute;left:4px'>Impuesto total</i></div>"
+    pages = {
+        "hash": page("<h1>Hola</h1><script>location.hash='#/login'</script>"),
+        "panel": page(f"<h1>Hola</h1><main style='height:500px;overflow:auto'><div style='height:2000px'>x</div>{over}</main>"),
+        "nav": page("<h1 style='margin:0'>Hola</h1><header style='position:fixed;top:0;left:0;right:0;height:50px;background:#fff'></header>"),
+        "clave": page("<h1>Hola</h1><input id=c>"),
+        "bien": page("<header style='position:sticky;top:0;background:rgba(255,255,255,.4)'>Menú principal</header><h1>Hola</h1>"
+                     "<aside style='position:fixed;right:0;top:0;width:300px;transform:translateX(100%)'>Panel cerrado</aside>"
+                     "<div id=alto style='height:2600px'>" + "<p>Pan nan con ajo</p>" * 60 + "</div>", "body{overflow-x:hidden}"),
+    }
+    exp = [{"visible": "h1"}]
+    screens = []
+    for n, h in pages.items():
+        (repo / f"{n}.html").write_text(h, encoding="utf-8")
+        screens.append({"id": n, "path": f"/{n}.html" + ("#/clientes" if n == "hash" else ""), "viewports": ["desktop"], "expect": exp})
+    screens[3].update(steps=[{"fill": {"selector": "#c", "env": "CLAVE_E2E"}}], expect=[{"value": {"selector": "#c", "equals": "otra"}}])
+    screens[4]["expect"] = [{"visible": "#alto"}]
+    tid, td = new(repo)
+    c = contract(td)
+    c["screens"] = screens
+    (td / vc.SPEC).write_text(json.dumps(c), encoding="utf-8")
+    ev = verify(repo, td, tid, site)
+    got = {s["id"]: s for s in ev["screens"]}
+    rules = {n: {p["rule"] for p in s["problems"]} for n, s in got.items()}
+    assert "redireccion" in rules["hash"] and "texto-encimado" in rules["panel"] and rules["nav"], rules
+    assert got["panel"]["extra"] and set(got["panel"]["extra"]) <= set(ev["shots"])
+    assert "expectativa" in rules["clave"] and "s3creto" not in (td / vc.EVIDENCE).read_text(encoding="utf-8")
+    assert got["bien"]["ok"], got["bien"]["problems"]
+
+
+@browser
+def test_regenerated_golden_passes_the_first_time(repo):
+    tid, td = new(repo)
+    (repo / "g.py").write_text("import base64,os;open('golden.png','wb').write(base64.b64decode("
+        "'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAwPAfAAcAAf9+CLHQAAAAAElFTkSuQmCC'))", encoding="utf-8")
+    c = contract(td)
+    c["screens"] = [{"id": "golden", "kind": "image", "file": "golden.png", "command": "python g.py"}]
+    (td / vc.SPEC).write_text(json.dumps(c), encoding="utf-8")
+    ev = verify(repo, td, tid, None)
+    assert ev["ok"], ev
+
+
 @pytest.fixture
 def site(repo):
     class H(http.server.SimpleHTTPRequestHandler):

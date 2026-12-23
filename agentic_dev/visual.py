@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -25,12 +26,32 @@ def _reachable(url: str) -> bool:
         return getattr(e, "code", 0) and e.code < 500
 
 
+def _listening() -> set[int]:
+    """TCP ports already taken before the dev server starts (empty if the system does not tell)."""
+    try:
+        txt = subprocess.run(["netstat", "-an"], capture_output=True, text=True, errors="replace", timeout=20).stdout
+        return {int(m.group(1)) for ln in txt.splitlines() if re.search(r"LISTEN", ln)
+                and (m := re.search(r"[:.](\d+)\s", ln))}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    ports = set()
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):  # Linux without net-tools
+        try:
+            rows = [ln.split() for ln in Path(f).read_text().splitlines()[1:]]
+        except OSError:
+            continue
+        ports |= {int(r[1].rsplit(":", 1)[1], 16) for r in rows if r[3] == "0A"}
+    return ports
+
+
 def with_server(root: Path, out_dir: Path, label: str, url: str | None, dev_command: str | None, start: bool, run,
                 ready_timeout: int = 120, existing: str | None = None, strict: bool = True) -> tuple[dict, dict]:
     """Make sure the app answers (starting `dev_command` if asked), call `run(url)`, tear the server down.
     Returns (info, result). `strict`: a server this run did not start is only accepted with a reason in `existing`,
     because it may be another app or an old build."""
     server = None
+    learned = not url
+    taken: set[int] = set()
     log_path = out_dir / f"{label}-devserver.log"
     info: dict = {"started_server": False}
     try:
@@ -44,6 +65,7 @@ def with_server(root: Path, out_dir: Path, label: str, url: str | None, dev_comm
             # something already answers there: may be ANOTHER app on the same port — say so in the evidence
             info["warning"] = f"{url} ya respondía antes de arrancar: se usó el servidor existente (confirmar que es esta app)"
         if start and dev_command and not up:
+            taken = _listening() if learned and strict else set()
             logf = open(log_path, "w", encoding="utf-8", errors="replace")
             kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
             server = subprocess.Popen(dev_command, cwd=root, shell=True, stdout=logf, stderr=subprocess.STDOUT,
@@ -64,6 +86,9 @@ def with_server(root: Path, out_dir: Path, label: str, url: str | None, dev_comm
         if not url or not _reachable(url):
             tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:] if log_path.exists() else ""
             return info, {"ok": False, "error": f"app no alcanzable ({url or 'URL desconocida'})", "server_log_tail": redact(tail)}
+        if learned and strict and (urllib.parse.urlsplit(url).port in taken or server.poll() is not None):
+            return info, {"ok": False, "usage": True, "error": f"{url} lo anunció dev_command, pero ese puerto ya estaba ocupado "
+                          "o el proceso terminó: responde otro servidor. Apágalo o fija `visual.base_url`"}
         info["url"] = url
         return info, run(url)
     finally:

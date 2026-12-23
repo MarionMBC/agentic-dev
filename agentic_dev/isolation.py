@@ -144,7 +144,7 @@ _PROTECTED_DIRS = {".claude", ".vscode", ".idea", ".devcontainer", ".husky", ".g
 _PROTECTED_FILES = {".mcp.json", ".envrc", ".gitmodules", ".pre-commit-config.yaml", "lefthook.yml", ".lefthook.yml",
                     ".gitignore", ".gitattributes", "mise.toml", ".mise.toml"}
 _AGENT_TRUSTED = re.compile(r"^(state|gates|security|formal-check)\.json$|^verdict-.*\.json$|^workers\.jsonl$|"
-                            r"^report\.md$", re.I)
+                            r"^(report|visual)\.md$", re.I)
 # notes and images only: anything the host later runs (a Lean project for `formal check`) stays in the quarantine
 _AGENT_BACK_EXT = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp")
 

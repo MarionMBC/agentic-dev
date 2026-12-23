@@ -13,6 +13,9 @@
 - El juez demuestra que abrió cada captura con códigos de un solo uso. `visual.judge: "off"` lo desactiva y el reporte lo dice.
 - `task skip VISUAL_QA` se rechaza si el diff toca UI. Con `--no-visible-change` se omite, sin nivel VERIFICADO.
 - Las capturas sueltas fallan con 4xx y avisan si la página terminó en otra ruta.
+- La evidencia debe seguir vigente al cerrar: un cambio de código en DOCS o ARTIFACT obliga a verificar otra vez, y volver a un
+  paso anterior baja el nivel alcanzado.
+- El reporte publicado muestra tablas de verdad (antes salían como texto con barras) y se lee en el teléfono.
 - Las tareas creadas antes de 2.6 conservan las reglas anteriores.
 - **Límites**: no impide que un agente falsifique archivos en disco a propósito, y sin imagen de referencia solo se comprueba
   lo que el contrato enumera más lo que vea el juez.

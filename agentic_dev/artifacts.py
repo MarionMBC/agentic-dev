@@ -44,7 +44,7 @@ def _demote(body: str) -> str:
 def _git(root: Path, *args: str) -> str:
     try:
         return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=30).stdout.strip()
+                              errors="replace", timeout=30).stdout.rstrip()
     except Exception:
         return ""
 
@@ -140,7 +140,7 @@ def build(root: Path, task_id: str) -> Path:
         if (d / fname).exists():
             out += [f"## {title}", "", _demote(redact((d / fname).read_text(encoding="utf-8"))).strip(), ""]
     if not research:
-        out += ["## Sugerencia git (no ejecutado)", "", f"- Rama: `{st.get('suggested_branch') or 'feat/' + st['dir'].split('-', 3)[-1][:40]}`",
+        out += ["## Sugerencia git (no ejecutado)", "", f"- Rama: `{st.get('branch') or st.get('suggested_branch') or 'feat/' + st['dir'].split('-', 3)[-1][:40]}`",
                 f"- Commit: `{st.get('suggested_commit') or st['title']}`", ""]
     if st.get("artifact_url"):
         out += ["## Artifact publicado", "", f"- {st['artifact_url']}", ""]

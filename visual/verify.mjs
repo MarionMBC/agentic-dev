@@ -20,7 +20,15 @@ for (const [name, v] of Object.entries(contract.viewport_sizes || {})) {
   VIEWPORTS[name] = { viewport: { width: v.width, height: v.height }, deviceScaleFactor: v.scale || 1, isMobile: !!v.mobile, hasTouch: !!v.mobile };
 }
 const POLL = 5000;
-const redact = (s) => String(s).replace(/([?&](?:token|key|apikey|api_key|access_token|auth|signature|sig|code)=)[^&#\s]+/gi, '$1***');
+const redact = (s) => String(s).replace(/([?&][\w.-]*(?:token|key|auth|signature|sig|code|secret|password|credential)[\w.-]*=)[^&#\s»]+/gi, '$1***');
+// values typed from environment variables never reach the evidence, wherever the page echoes them
+const secrets = [...(contract.setup || []), ...contract.screens.flatMap((s) => s.steps || [])]
+  .map((s) => s.fill?.env && process.env[s.fill.env]).filter((x) => x && x.length > 2);
+const scrub = (v) => {
+  if (typeof v === 'string') return secrets.reduce((t, x) => t.split(x).join('***'), redact(v));
+  if (Array.isArray(v)) return v.map(scrub);
+  return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)])) : v;
+};
 const first = (e) => redact(e.message.split('\n')[0]).slice(0, 300);
 const slug = (s) => String(s).replace(/[^\w-]+/g, '_');
 
@@ -75,9 +83,11 @@ const CHECKS = {
       for (let e = el; e; e = e.parentElement) o *= Number(getComputedStyle(e).opacity);
       if (o < 0.1) return `«${name}» es transparente (opacidad ${o.toFixed(2)})`;
       const r = el.getBoundingClientRect();
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
-      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return `«${name}» queda fuera de la pantalla`;
+      const l = Math.max(0, r.left); // middle of the part on screen: the element may be taller than the screen
+      const t = Math.max(0, r.top);
+      const x = (l + Math.min(innerWidth, r.right)) / 2;
+      const y = (t + Math.min(innerHeight, r.bottom)) / 2;
+      if (r.right <= 0 || r.bottom <= 0 || l >= innerWidth || t >= innerHeight) return `«${name}» queda fuera de la pantalla`;
       if (getComputedStyle(el).pointerEvents === 'none') return null;
       const top = document.elementFromPoint(x, y);
       return !top || top === el || el.contains(top) || top.contains(el) ? null : `«${name}» está tapado por <${top.tagName.toLowerCase()} class="${top.className}">`;
@@ -206,8 +216,9 @@ async function webScreen(browser, sc, vp) {
     e.status = resp?.status() ?? null;
     if (e.status >= 400) bad('http', `la página respondió ${e.status}`);
     await settle(page);
-    const landed = new URL(page.url()).pathname.replace(/(.)\/$/, '$1');
-    const want = (sc.final_path || target.pathname).replace(/(.)\/$/, '$1');
+    const where = (u) => u.pathname.replace(/(.)\/$/, '$1') + (u.hash.startsWith('#/') ? u.hash.split('?')[0].replace(/(..)\/$/, '$1') : ''); // hash routers
+    const landed = where(new URL(page.url()));
+    const want = where(new URL(sc.final_path || target, job.url));
     if (landed !== want) bad('redireccion', `se pidió ${want} y terminó en ${landed}`);
     for (const s of sc.steps || []) await step(page, s);
     if (sc.steps?.length) await settle0(page);
@@ -216,23 +227,9 @@ async function webScreen(browser, sc, vp) {
     for (const c of e.checks.filter((x) => !x.ok)) bad('expectativa', c.why);
     await page.evaluate(() => scrollTo(0, 0));
 
-    // layout audit: whole page once, then what is painted at each scroll position
     const ignore = (sc.layout_ignore || []).map((x) => x.selector);
-    const found = await page.evaluate(auditPage, { ignore, mode: 'full' });
-    const height = await page.evaluate(() => document.documentElement.scrollHeight);
-    const vh = await page.evaluate(() => innerHeight);
-    for (let y = vh; y < Math.min(height, vh * 15); y += vh) {
-      await page.evaluate((to) => scrollTo(0, to), y);
-      found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted' }));
-    }
-    await page.evaluate(() => scrollTo(0, 0));
-    const seen = new Set();
-    for (const f of found) {
-      const k = f.rule + f.selector + f.detail;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      (f.severity === 'error' ? e.problems : e.warnings).push({ rule: f.rule, detail: `${f.selector}: ${f.detail}` });
-    }
+    const interacted = !!sc.steps?.length;
+    const found = await page.evaluate(auditPage, { ignore, mode: 'full', interacted });
     const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     if (over > 1) bad('desborde-horizontal', `la página es ${over}px más ancha que la pantalla`);
 
@@ -260,6 +257,44 @@ async function webScreen(browser, sc, vp) {
       e.reference = { file: ref, ...compare(buf, path.resolve(taskDir, ref), path.join(out, `diff-${slug(sc.id)}-${slug(vp)}.png`), sc, boxes, preset.deviceScaleFactor || 1) };
       if (!e.reference.ok) bad('referencia', e.reference.why);
     }
+    // last, because scrolling can close menus: what is painted further down, in the page and in its scrolling panels
+    const painted = async () => found.push(...await page.evaluate(auditPage, { ignore, mode: 'painted', interacted }));
+    const [height, vh] = await page.evaluate(() => [document.documentElement.scrollHeight, innerHeight]);
+    for (let y = vh; y < Math.min(height, vh * 15); y += vh) {
+      await page.evaluate((to) => scrollTo(0, to), y);
+      await painted();
+    }
+    await page.evaluate(() => scrollTo(0, 0));
+    const panels = await page.evaluate(() => {
+      const list = [...document.querySelectorAll('body *')].filter((el) => /auto|scroll/.test(getComputedStyle(el).overflowY)
+        && el.scrollHeight > el.clientHeight + 20 && el.clientHeight > 40 && el.checkVisibility());
+      window.__panels = list;
+      return list.map((el) => ({ h: el.clientHeight, total: el.scrollHeight, big: el.clientHeight > innerHeight * 0.4, name: el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}` }));
+    });
+    e.extra = [];
+    for (const [i, p] of panels.slice(0, 10).entries()) {
+      const to = (y) => page.evaluate(([k, v]) => { window.__panels[k].scrollIntoView({ block: 'nearest' }); window.__panels[k].scrollTop = v; }, [i, y]);
+      for (let y = p.h, n = 1; y < p.total; y += p.h, n++) {
+        if (n > 15) { bad('zona-sin-revisar', `${p.name} tiene ${p.total}px de contenido con desplazamiento propio: dividir la pantalla con steps`); break; }
+        await to(y);
+        await page.waitForTimeout(120);
+        await painted();
+        if (p.big) {
+          const f = `verify-${slug(sc.id)}-${slug(vp)}-panel${i + 1}-${n}.png`;
+          await page.screenshot({ path: path.join(out, f), animations: 'disabled', caret: 'hide' });
+          e.extra.push(f);
+        }
+      }
+      await to(0);
+    }
+    if (panels.length > 10) bad('zona-sin-revisar', `${panels.length} zonas con desplazamiento propio, se revisan 10`);
+    const seen = new Set();
+    for (const f of found) {
+      const k = f.rule + f.selector + f.detail;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      (f.severity === 'error' ? e.problems : e.warnings).push({ rule: f.rule, detail: `${f.selector}: ${f.detail}` });
+    }
   } catch (err) {
     bad('ejecucion', first(err));
     if (!e.shot) {
@@ -281,6 +316,7 @@ function imageScreen(sc) { // Flutter golden, PDF page, e-mail: a PNG that the t
   const e = { id: sc.id, viewport: 'image', path: sc.file, ac: sc.ac || [], problems: [], warnings: [], checks: [], shot: null };
   try {
     const buf = fs.readFileSync(path.resolve(root, sc.file));
+    PNG.sync.read(buf); // not a PNG: throws before a single byte is copied
     e.shot = `verify-${slug(sc.id)}-image.png`;
     fs.writeFileSync(path.join(out, e.shot), buf);
     if (flat(buf)) e.problems.push({ rule: 'pagina-en-blanco', detail: 'la imagen es de un solo color' });
@@ -311,5 +347,5 @@ if (jobs.length) {
 }
 for (const s of screens) s.ok = !s.problems.length && !!s.shot;
 const ok = screens.length > 0 && screens.every((s) => s.ok);
-fs.writeFileSync(job.result, JSON.stringify({ ok, screens }, null, 2));
+fs.writeFileSync(job.result, JSON.stringify({ ok, screens: scrub(screens) }, null, 2));
 process.exit(ok ? 0 : 1);

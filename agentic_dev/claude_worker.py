@@ -181,12 +181,14 @@ VERDICT_SCHEMA = {
 
 
 def claude_args(model: str, max_turns: int | None, extra_dirs: list[str] | None = None, verdict: bool = False,
-                max_budget_usd: float | None = None) -> list[str]:
+                max_budget_usd: float | None = None, tools: str | None = None) -> list[str]:
     """Flags for `claude -p` (no executable, no --settings): shared by host and isolated workers."""
     cmd = ["-p", "--model", model, "--output-format", "json", "--dangerously-skip-permissions",
            "--append-system-prompt", AUTONOMY_PROMPT]
     if max_turns:
         cmd += ["--max-turns", str(max_turns)]
+    if tools:  # a role that only looks: no shell, no writing, no MCP servers
+        cmd += ["--tools", tools, "--strict-mcp-config"]
     if verdict:
         cmd += ["--json-schema", json.dumps(VERDICT_SCHEMA, separators=(",", ":"))]
     if max_budget_usd:
@@ -197,13 +199,13 @@ def claude_args(model: str, max_turns: int | None, extra_dirs: list[str] | None 
 
 
 def build_command(prompt: str, model: str, max_turns: int | None, extra_dirs: list[str] | None = None,
-                  verdict: bool = False, max_budget_usd: float | None = None) -> list[str]:
+                  verdict: bool = False, max_budget_usd: float | None = None, tools: str | None = None) -> list[str]:
     exe = which("claude")
     if not exe:
         raise WorkerError("`claude` no está en PATH")
     # El encargo va por stdin (run_worker), nunca por argv: limite de 32767 de CreateProcess en Windows y
     # visibilidad en la lista de procesos. `prompt` se conserva en la firma por compatibilidad.
-    return [exe, *claude_args(model, max_turns, extra_dirs, verdict, max_budget_usd), "--settings", str(_settings_file())]
+    return [exe, *claude_args(model, max_turns, extra_dirs, verdict, max_budget_usd, tools), "--settings", str(_settings_file())]
 
 
 def worker_env(base: dict) -> dict:
@@ -277,17 +279,18 @@ def _root_of(path: Path, cwd: Path) -> Path | None:
 
 def run_worker(prompt: str, cwd: Path, model: str | None = None, max_turns: int | None = None,
                timeout: int = 3600, task_dir: Path | None = None, label: str = "worker", verdict: bool = False,
-               max_budget_usd: float | None = None, isolation: str = "none", wsl_distro: str | None = None) -> dict:
+               max_budget_usd: float | None = None, isolation: str = "none", wsl_distro: str | None = None,
+               tools: str | None = None) -> dict:
     mid = resolve_model(model)
     label = re.sub(r"[^\w-]", "_", label or "") or "worker"  # used in file names inside the task dir
     start = time.time()
     alerts: list[str] = []
     if isolation == "none":
-        cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
+        cmd = build_command(prompt, mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd, tools=tools)
         code, out, err = _run(cmd, cwd, worker_env(os.environ), prompt, timeout)
     else:
         from . import isolation as iso
-        args = claude_args(mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd)
+        args = claude_args(mid, max_turns, verdict=verdict, max_budget_usd=max_budget_usd, tools=tools)
         try:
             pl = iso.plan(isolation, args, cwd, CLAUDE_PROFILE_DIR, timeout, wsl_distro,
                           task=task_dir.name if task_dir else None)

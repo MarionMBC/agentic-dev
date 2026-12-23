@@ -1,7 +1,8 @@
 // Runs INSIDE the page (page.evaluate). Pure geometry over the rendered DOM: finds what a screenshot reviewer misses
 // (text cut, covered or printed over other text, broken images, blank page, leaked placeholders).
 // Returns [{rule, severity: 'error'|'warn', selector, detail}]. Coordinates are CSS pixels.
-export function auditPage({ ignore = [], mode = 'full' } = {}) {
+export function auditPage({ ignore = [], mode = 'full', interacted = false } = {}) {
+  const up = (e) => e.parentElement || (e.getRootNode() instanceof ShadowRoot ? e.getRootNode().host : null);
   const out = [];
   const seen = new Set();
   const ignored = (el) => ignore.some((s) => { try { return el.closest(s); } catch { return false; } });
@@ -28,7 +29,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
   const style = new Map();
   const cs = (el) => { let s = style.get(el); if (!s) { s = getComputedStyle(el); style.set(el, s); } return s; };
   const shown = (el) => {
-    for (let e = el; e; e = e.parentElement) {
+    for (let e = el; e; e = up(e)) {
       const s = cs(e);
       if (s.display === 'none' || Number(s.opacity) < 0.05) return false;
     }
@@ -36,12 +37,12 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
   };
   // "sr-only" pattern: 1px box or clip on purpose
   const srOnly = (el) => {
-    for (let e = el; e && e !== document.body; e = e.parentElement) {
+    for (let e = el; e && e !== document.body; e = up(e)) {
       const s = cs(e);
       const r = e.getBoundingClientRect();
       if (s.position === 'absolute' || s.position === 'fixed') {
         if ((r.width <= 1.5 && r.height <= 1.5) || /^rect\((0|1)px/.test(s.clip) || s.clipPath === 'inset(50%)') return true;
-        if (r.right < 0 || r.bottom + scrollY < 0) return true; // parked off-screen (skip links)
+        if (r.right <= 0 || r.bottom + scrollY <= 0 || r.left >= innerWidth) return true; // parked off-screen (skip link, closed drawer)
       }
     }
     return false;
@@ -54,8 +55,17 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
     return s.backgroundColor !== 'transparent' && (m.length < 4 || Number(m[3]) > 0.5);
   };
   const texts = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+  const nodes = [];
+  const images = [];
+  const collect = (rootNode, shadow) => { // open shadow roots too: web components hide text from a plain walk
+    const w = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      if (n.nodeType === 3) nodes.push([n, shadow]);
+      else { if (n.tagName === 'IMG') images.push(n); if (n.shadowRoot) collect(n.shadowRoot, true); }
+    }
+  };
+  collect(document.body, false);
+  for (const [n, shadow] of nodes) {
     const el = n.parentElement;
     const txt = n.data.trim();
     if (!txt || !el || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/.test(el.tagName)) continue;
@@ -63,7 +73,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
     const range = document.createRange();
     range.selectNodeContents(n);
     const rects = [...range.getClientRects()].filter((r) => r.width > 1 && r.height > 1);
-    if (rects.length) texts.push({ el, txt, rects });
+    if (rects.length) texts.push({ el, txt, rects, shadow });
   }
 
   if (mode === 'full') {
@@ -78,10 +88,10 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
     }
     for (const { el, txt } of texts) {
       if (el.closest('code,pre,textarea')) continue;
-      const m = txt.match(/\[object Object\]|\{\{[^}]*\}\}|\bNaN\b|^(undefined|null)$|\bundefined\b|lorem ipsum/i);
+      const m = /\[object Object\]|\{\{[^}]*\}\}|\bNaN\b|^null$|\bundefined\b/.test(txt) || /lorem ipsum/i.test(txt);
       if (m) add('dato-sin-resolver', 'error', el, `texto visible «${txt.slice(0, 80)}»`);
     }
-    for (const img of document.images) {
+    for (const img of images) {
       if (ignored(img) || !shown(img)) continue;
       const r = img.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
@@ -98,7 +108,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
       let by = null;
       let left = 0; // part of the text that can still be seen: none = closed accordion or carousel slide, not a cut
       const vis = rects.map((r) => ({ l: r.left, t: r.top, r: r.right, b: r.bottom }));
-      for (let a = el; a && a !== document.documentElement; a = a.parentElement) {
+      for (let a = el; a && a !== document.documentElement; a = up(a)) {
         const s = cs(a);
         const cx = /hidden|clip/.test(s.overflowX);
         const cy = /hidden|clip/.test(s.overflowY);
@@ -132,7 +142,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
         if (cs(document.documentElement).overflowX === 'hidden' || cs(document.body).overflowX === 'hidden') {
           if (right > document.documentElement.clientWidth + 2 && !cut) {
             let scroller = false;
-            for (let a = el; a && a !== document.body; a = a.parentElement) if (/auto|scroll/.test(cs(a).overflowX)) scroller = true;
+            for (let a = el; a && a !== document.body; a = up(a)) if (/auto|scroll/.test(cs(a).overflowX)) scroller = true;
             if (!scroller) add('texto-cortado', 'error', el, `«${txt.slice(0, 60)}» se sale ${Math.round(right - document.documentElement.clientWidth)}px de la pantalla`);
           }
         }
@@ -142,7 +152,22 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
 
   // what is painted at the current scroll position: covered text and text over text
   const inView = [];
+  // Covering content is the job of a modal, a toast or an open menu; at the top of an unscrolled page, a fixed header
+  // over the content is the classic bug.
+  const floats = (el) => {
+    for (let e = el; e; e = up(e)) {
+      const s = cs(e);
+      if (e.matches('dialog,[popover],[role=dialog],[role=menu],[role=listbox],[role=tooltip]')) return true;
+      if (interacted && s.position === 'absolute' && s.zIndex !== 'auto') return true;
+      if (/fixed|sticky/.test(s.position)) {
+        const r = e.getBoundingClientRect();
+        return !(mode === 'full' && scrollY === 0 && r.top <= 1 && r.height < innerHeight * 0.4);
+      }
+    }
+    return false;
+  };
   for (const t of texts) {
+    if (t.shadow) continue; // elementFromPoint does not see inside
     for (const r of t.rects) {
       const x = r.left + r.width / 2;
       const y = r.top + r.height / 2;
@@ -155,9 +180,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
       if (at < 0) continue; // clipped or pointer-events:none: not decidable here
       const cover = stack.slice(0, at).find((e) => !e.contains(t.el) && !t.el.contains(e) && opaque(e));
       if (!cover) continue;
-      let floating = false; // modal, sticky header, toast: covering content is their job
-      for (let e = cover; e; e = e.parentElement) if (/fixed|sticky/.test(cs(e).position) || e.matches('dialog,[role=dialog],[role=menu],[role=listbox],[role=tooltip]')) floating = true;
-      add('texto-tapado', floating ? 'warn' : 'error', t.el, `«${t.txt.slice(0, 60)}» queda debajo de ${sel(cover)}`);
+      add('texto-tapado', floats(cover) ? 'warn' : 'error', t.el, `«${t.txt.slice(0, 60)}» queda debajo de ${sel(cover)}`);
     }
   }
   const visibleAt = (el, x, y) => {
@@ -182,7 +205,7 @@ export function auditPage({ ignore = [], mode = 'full' } = {}) {
       const x = (l + rr) / 2;
       const y = (t + bt) / 2;
       if (visibleAt(a.el, x, y) && visibleAt(b.el, x, y)) {
-        add('texto-encimado', 'error', b.el, `«${b.txt.slice(0, 40)}» se imprime sobre «${a.txt.slice(0, 40)}» (${sel(a.el)})`);
+        add('texto-encimado', floats(a.el) || floats(b.el) ? 'warn' : 'error', b.el, `«${b.txt.slice(0, 40)}» se imprime sobre «${a.txt.slice(0, 40)}» (${sel(a.el)})`);
       }
     }
   }

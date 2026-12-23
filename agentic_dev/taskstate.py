@@ -166,6 +166,7 @@ def _check_visual(root: Path, st: dict, cur: str) -> bool:
     if not st.get("visual_gate"):
         return False
     skipped = "VISUAL_QA" in st["skipped"]
+    late = cur in ("DOCS", "ARTIFACT")  # evidence must still hold when the task closes, not only when it was made
     if skipped:
         return PIPELINE.index(cur) >= PIPELINE.index("SECURITY") and vc.required(root, st)
     d = task_dir(root, st["id"])
@@ -175,10 +176,10 @@ def _check_visual(root: Path, st: dict, cur: str) -> bool:
             raise TransitionError("el cambio se ve y falta acordar cómo debe verse antes de programar:\n- " + "\n- ".join(errs))
         if not st.get("visual_contract"):
             vc.seal(st, d)
-    if cur == "VISUAL_QA" and vc.required(root, st):
+    if (cur == "VISUAL_QA" or late) and vc.required(root, st):
         errs = vc.gate_problems(root, st, d)
         if errs:
-            raise TransitionError("VISUAL_QA sin evidencia válida:\n- " + "\n- ".join(errs).replace("<T>", st["id"]))
+            raise TransitionError("VISUAL_QA sin evidencia vigente:\n- " + "\n- ".join(errs).replace("<T>", st["id"]))
     return False
 
 
@@ -254,6 +255,16 @@ def block(root: Path, task_id: str, reason: str) -> dict:
     return st
 
 
+def _lower_levels(st: dict, to: str) -> None:
+    """Going back to an earlier step: what was proven after it has to be proven again."""
+    if st.get("kind") == "research":
+        return
+    v, i = st["verification"], PIPELINE.index(to)
+    v["verified"] = v["verified"] and i > PIPELINE.index("VISUAL_QA")
+    v["tested"] = v["tested"] and i > PIPELINE.index("TEST")
+    v["implemented"] = v["implemented"] and i > PIPELINE.index("IMPLEMENT")
+
+
 def retest(root: Path, task_id: str, note: str = "") -> dict:
     """After FIX, go back to TEST (regressions) — or straight to the failed gate if it was TEST itself."""
     st = load(root, task_id)
@@ -261,6 +272,7 @@ def retest(root: Path, task_id: str, note: str = "") -> dict:
         raise TransitionError("`retest` solo desde FIX")
     # research has no TEST: go back to the gate that failed (VERIFY/COMPUTE)
     back = st.get("failed_gate", "VERIFY") if st.get("kind") == "research" else "TEST"
+    _lower_levels(st, back)
     _log(st, "FIX", back, note or f"re-verificación tras fallo en {st.get('failed_gate')}")
     save(root, st)
     return st
@@ -281,6 +293,12 @@ def resume(root: Path, task_id: str, to: str, note: str, auto: bool = False) -> 
             raise TransitionError(f"límite de reanudaciones autónomas alcanzado ({limit}): reportar al usuario")
         st["auto_resumes"] = st.get("auto_resumes", 0) + 1
         st["limits"]["total_fix_cycles"] = st["fix_cycles"] + DEFAULT_LIMITS["total_fix_cycles"]
+    if st.get("visual_gate") and "VISUAL_QA" not in st["skipped"] and PIPELINE.index(to) > PIPELINE.index("VISUAL_QA"):
+        from . import visual_contract as vc
+        errs = vc.gate_problems(root, st, task_dir(root, task_id)) if vc.required(root, st) else []
+        if errs:
+            raise TransitionError("no se puede retomar después de VISUAL_QA sin evidencia vigente:\n- " + "\n- ".join(errs))
+    _lower_levels(st, to)
     st["attempts"] = {}
     st["error_signatures"] = {}
     _log(st, "BLOCKED", to, f"reanudado {'por el agente (autónomo)' if auto else 'por humano'}: {note}")

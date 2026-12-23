@@ -12,11 +12,11 @@ from . import __version__
 import re
 
 from . import (artifacts, claude_worker, cleanup, gates, isolation, knowledge, panel, quality, scaffold, security, skills_select,
-               taskstate, visual, youtrack)
+               taskstate, visual, visual_contract, youtrack)
 from .discover import discover
 from .dockerize import plan_docker
 from .hermes_setup import doctor, install_global, set_autonomy, trust_project
-from .util import find_root, safe_write
+from .util import find_root, now_iso, safe_write
 
 GLOBAL_KNOWLEDGE = Path.home() / ".agentic-dev" / "knowledge"
 
@@ -407,7 +407,7 @@ def cmd_task(a) -> int:
         elif a.action == "block":
             st = taskstate.block(root, tid, a.reason)
         elif a.action == "skip":
-            st = taskstate.skip(root, tid, a.step, a.reason)
+            st = taskstate.skip(root, tid, a.step, a.reason, getattr(a, "no_visible_change", False))
         elif a.action == "resume":
             auto = bool(getattr(a, "auto", False))
             if auto and _autonomy(root) != "full":
@@ -713,10 +713,86 @@ def cmd_rules(a) -> int:
     return 0
 
 
+def _write_visual_md(root: Path, td: Path, tid: str) -> None:
+    visual_contract.write_markdown(root, taskstate.load(root, tid), td)
+
+
+def _visual_contract(root: Path, td: Path | None, a, vcfg: dict) -> int:
+    if not td:
+        print("falta --task")
+        return 2
+    spec = td / visual_contract.SPEC
+    if a.init:
+        if spec.exists():
+            print(f"ya existe: {spec}")
+            return 2
+        spec.write_text(json.dumps(visual_contract.TEMPLATE, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"→ {spec}\nComplétalo con lo pedido por el usuario. Mockups o capturas aprobadas: {td / 'references'}")
+        return 0
+    st = taskstate.load(root, a.task)
+    if a.reseal:
+        if not (a.reason or "").strip():
+            print("--reseal exige --reason (queda en el reporte)")
+            return 2
+        _, errs = visual_contract.load(td)
+        if errs:
+            print("contrato inválido:\n- " + "\n- ".join(errs))
+            return 2
+        visual_contract.seal(st, td)
+        st.setdefault("visual_reseals", []).append({"at": now_iso(), "in": st["state"], "reason": a.reason.strip()})
+        taskstate.save(root, st)
+        print("contrato sellado de nuevo; la evidencia anterior ya no vale")
+        return 0
+    if a.verify:
+        ev = visual_contract.verify(root, st, td, a.url or vcfg.get("base_url"), vcfg.get("dev_command"), a.start, a.existing)
+        if ev.get("usage"):  # nothing was rendered: not a failed attempt
+            print(f"✗ {ev['error']}")
+            return 2
+        if not st.get("visual_contract"):
+            visual_contract.seal(st, td, "sellado al verificar, no antes de implementar")
+            taskstate.save(root, st)
+        _write_visual_md(root, td, a.task)
+        for s in ev["screens"]:
+            print(f"{'✓' if s['ok'] else '✗'} {s['id']}/{s['viewport']} → {s.get('shot')}")
+            for p in s["problems"]:
+                print(f"    ✗ {p['rule']}: {p['detail']}")
+            for p in s["warnings"][:8]:
+                print(f"    · {p['rule']}: {p['detail']}")
+        if ev.get("error"):
+            print(f"✗ {ev['error']}")
+        if not ev["ok"]:
+            bad = [f"{s['id']}/{s['viewport']}: {s['problems'][0]['rule']}" for s in ev["screens"] if s["problems"]]
+            why = ev.get("error") or "; ".join(bad)
+            code = _auto_fail(root, a.task, "VISUAL_QA", f"contrato visual: {why}", f"contrato visual: {why}")
+            return code if code is not None else 1
+        print("El contrato se cumple." + ("" if visual_contract.judge_mode(root) == "off" else
+              f" Falta el juez: agentic-dev visual --task {a.task} --judge"))
+        return 0
+    try:
+        mode, distro = _worker_isolation(root)
+        j = visual_contract.judge(root, st, td, a.model, mode, distro)
+    except (claude_worker.WorkerError, isolation.IsolationError) as e:
+        print(f"✗ {e}")
+        return 1
+    if j.get("usage"):
+        print(f"✗ {j['summary']}")
+        return 2
+    _write_visual_md(root, td, a.task)
+    print(f"juez visual: {j['verdict'] or 'SIN VEREDICTO VÁLIDO'}\n{j['summary']}")
+    for f in j.get("findings") or []:
+        print(f"  {f.get('severity')} · {f.get('file')}: {f.get('issue')}")
+    if j["verdict"] == "FAIL":
+        code = _auto_fail(root, a.task, "VISUAL_QA", f"juez visual: {j['summary'][:300]}", f"juez visual: {j['summary'][:120]}")
+        return code if code is not None else 3
+    return 0 if j["verdict"] == "PASS" else 1
+
+
 def cmd_visual(a) -> int:
     root = find_root()
     vcfg = gates.load_config(root).get("visual", {})
     td = _task_dir(root, a.task)
+    if a.init or a.verify or a.judge or a.reseal:
+        return _visual_contract(root, td, a, vcfg)
     paths = a.paths.split(",") if a.paths else vcfg.get("paths", ["/"])
     mangled = [x for x in paths if re.match(r"[A-Za-z]:[\\/]", x)]
     if mangled:  # Git Bash/MSYS rewrote "/x" into "C:/Program Files/Git/x": refuse before it records a bogus failure
@@ -735,7 +811,7 @@ def cmd_visual(a) -> int:
         results = json.loads(results_p.read_text(encoding="utf-8")) if results_p.exists() else []
         results = [x for x in results if x.get("label") != a.label] + [r]
         results_p.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-        (td / "visual.md").write_text(visual.visual_markdown(results), encoding="utf-8")
+        _write_visual_md(root, td, a.task)
     _p(r)
     if not r.get("ok"):
         bad = [f"{p['vp']}{p['path']}" for p in r.get("pages", []) if not p.get("ok")]
@@ -1098,6 +1174,8 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("task")
     t.add_argument("step")
     t.add_argument("--reason", required=True)
+    t.add_argument("--no-visible-change", action="store_true",
+                   help="VISUAL_QA con UI en el diff: se omite, pero la tarea no queda como verificada")
     t = tsp.add_parser("resume")
     t.add_argument("task")
     t.add_argument("--to", required=True)
@@ -1168,6 +1246,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--a11y", choices=["report", "strict", "off"], help="axe-core WCAG 2.1 AA (defecto: visual.a11y o report)")
     p.add_argument("--lighthouse", choices=["report", "strict", "off"],
                    help="scores Lighthouse performance/a11y/best-practices/SEO (defecto: visual.lighthouse u off)")
+    p.add_argument("--init", action="store_true", help="crear la plantilla de visual-spec.json (contrato visual)")
+    p.add_argument("--verify", action="store_true", help="comprobar el contrato visual y guardar la evidencia")
+    p.add_argument("--existing", metavar="MOTIVO", help="con --verify: usar un servidor ya levantado; por qué sirve este código")
+    p.add_argument("--judge", action="store_true", help="juez independiente (worker) sobre las capturas verificadas")
+    p.add_argument("--model", help="modelo del juez (defecto opus)")
+    p.add_argument("--reseal", action="store_true", help="aceptar un cambio del contrato ya sellado; exige --reason")
+    p.add_argument("--reason")
     p.set_defaults(fn=cmd_visual)
 
     p = sp.add_parser("rules", help="reglas estructurales ast-grep (gate structural)")

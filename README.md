@@ -74,6 +74,8 @@ Estas reglas se hacen cumplir en código, no dependen del prompt:
   - intentos de fix por gate: TEST 3, REVIEW 2, SECURITY 2, VISUAL_QA 2;
   - total de ciclos de fix: 6;
   - el mismo error (misma firma) más de 2 veces pasa a `BLOCKED` con el motivo «el enfoque no converge».
+- Una tarea `--ui` no sale de PLAN sin contrato visual (`visual-spec.json`) ni de VISUAL_QA sin evidencia del código actual
+  y juez independiente PASS. Omitir VISUAL_QA con UI en el diff se rechaza; con `--no-visible-change` la tarea no llega a VERIFICADO.
 - Sólo se pueden omitir `VISUAL_QA` y `DOCS`, y siempre con motivo. El motivo queda en el timeline y en el reporte.
 - Los niveles de evidencia (implementado, probado, verificado) los marca la máquina de estados, no el modelo.
 
@@ -180,6 +182,7 @@ En modo `--oneshot` el guard **bloquea** las acciones de alto impacto. Para auto
 | `agentic-dev gates [--task T] [--only build,test] [--base ref]` | Ejecuta build, lint, structural (ast-grep), typecheck, format, deadcode, test, diff_coverage, mutation (solo archivos cambiados) y e2e; los que no tienen comando quedan «skipped» |
 | `agentic-dev rules init` | Reglas estructurales ast-grep (`sgconfig.yml` + `.agent/rules/`) contra errores típicos de agentes; activa el gate `structural` |
 | `agentic-dev security [--task T] [--only secrets,deps,sast,config,actions]` | Scanners (exit 0 = passed, 1 = failed, 5 = incompleto) Código de terceros copiado tal cual: `"security": {"exclude": ["vendor/**"]}` en `.agent/config.json` (globs por segmento: `*` no cruza `/`, `**` = cualquier profundidad; cada patrón debe anclarse en una carpeta literal; los secretos nunca se excluyen; config inválida = exit 2; el reporte muestra cuántos hallazgos se excluyeron) |
+| `agentic-dev visual --task T --init \| --verify --start \| --judge \| --reseal --reason "…"` | Contrato visual: cómo debe verse (antes de programar), comprobación contra él y contra las referencias, juez independiente |
 | `agentic-dev visual --task T --label before\|after --start [--paths /a,/b] [--a11y report\|strict] [--lighthouse report\|strict]` | Screenshots, consola, red, axe-core WCAG 2.1 AA y scores Lighthouse |
 | `agentic-dev artifact build T` | Genera `report.md` (con la sección «Costo» de la tarea; `"costs": {"auto": false}` la apaga) |
 | `agentic-dev costs [--days 7] [--task T] [--json]` | Costo de Claude Code por día, modelo y sesión (ccusage 20.1.2, offline, todos los perfiles `~/.claude*`) y de los workers; con `--task`, lo atribuido a la tarea (`costs.md`) |

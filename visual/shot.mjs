@@ -51,10 +51,13 @@ for (const vpName of vps) {
     try {
       const resp = await page.goto(target, { waitUntil: 'networkidle', timeout: 45000 });
       entry.status = resp?.status() ?? null;
+      if (entry.status >= 400) entry.navigationError = `la página respondió ${entry.status}`;
     } catch (e) {
       entry.navigationError = e.message.split('\n')[0];
     }
     await page.waitForTimeout(wait);
+    const landed = new URL(page.url()).pathname;
+    if (landed !== new URL(target).pathname) entry.landed = landed; // e.g. the login page instead of the screen
     // horizontal overflow = classic responsive bug
     entry.horizontalOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1).catch(() => null);
     entry.title = await page.title().catch(() => '');
@@ -87,5 +90,5 @@ for (const vpName of vps) {
 await browser.close();
 report.ok = failures === 0;
 fs.writeFileSync(path.join(args.out, `${label}-visual-report.json`), JSON.stringify(report, null, 2));
-console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, a11ySerious: (e.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length, a11yTotal: (e.a11y || []).length, a11yError: e.a11yError, navErr: e.navigationError })) }));
+console.log(JSON.stringify({ ok: report.ok, pages: report.pages.map((e) => ({ vp: e.viewport, path: e.path, landed: e.landed, ok: e.ok, shot: e.screenshot, consoleErrors: e.console.filter((c) => c.type === 'error').length, pageErrors: e.pageErrors.length, httpErrors: e.httpErrors.length, overflow: e.horizontalOverflow, a11ySerious: (e.a11y || []).filter((v) => ['serious', 'critical'].includes(v.impact)).length, a11yTotal: (e.a11y || []).length, a11yError: e.a11yError, navErr: e.navigationError })) }));
 process.exit(report.ok ? 0 : 1);

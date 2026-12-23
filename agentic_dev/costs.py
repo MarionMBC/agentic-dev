@@ -266,13 +266,15 @@ def task_markdown(t: dict) -> str:
     lines = ["# Costo de la tarea", "", f"Generado: {t['generated']} · ccusage {CCUSAGE_PIN} (estimación del cliente)", ""]
     if t.get("error"):
         lines += [f"**Error ccusage**: {t['error']}", ""]
+    n = sum(not r["cost_usd"] for r in t["sessions"])
+    unpriced = f" (sin contar {n}: ccusage no tiene precio para su modelo)" if n else ""
     lines += [f"- **Workers** (`agentic-dev claude --task`): ${w['cost_usd']:.2f} en {w['runs']} corridas"
               + (" — " + ", ".join(f"{k} ${v:.2f}" for k, v in w["by_label"].items()) if w["by_label"] else ""),
               f"- **Sesiones interactivas de Claude Code que trabajaron la tarea** (sin los workers): "
-              f"${t['sessions_cost_usd']:.2f} en {len(t['sessions'])} sesiones — lo que gastaron esas sesiones desde "
+              f"${t['sessions_cost_usd']:.2f} en {len(t['sessions'])} sesiones{unpriced} — lo que gastaron esas sesiones desde "
               f"el {t['since']} (día de creación de la tarea). Si una sesión trabajó también en otras cosas, eso está "
               "sumado: es una cota superior.", ""]
     if t["sessions"]:
         lines += ["| Sesión | Costo | Modelos |", "|---|---|---|"]
-        lines += [f"| `{r['session'][:8]}` | ${r['cost_usd']:.2f} | {', '.join(r['models'])} |" for r in t["sessions"]]
+        lines += [f"| `{r['session'][:8]}` | " + (f"${r['cost_usd']:.2f}" if r["cost_usd"] else "sin precio en ccusage") + f" | {', '.join(r['models'])} |" for r in t["sessions"]]
     return "\n".join(lines) + "\n"

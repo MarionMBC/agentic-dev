@@ -152,11 +152,15 @@ Guarda el `TASK-NNN`. Todo artefacto va en el directorio que imprime. `agentic-d
 | TEST | agentic-tester | tests nuevos + `agentic-dev gates --task T` | `tests.md`, `gates.json` |
 | REVIEW | agentic-reviewer (contexto fresco, veredicto JSON) | review del diff contra spec | `review.md`, `verdict-review.json` |
 | SECURITY | agentic-security | `agentic-dev security --task T` (5 scanners) + revisión OWASP del diff (veredicto JSON) | `security.md` |
-| VISUAL_QA | agentic-visual-qa | `agentic-dev visual --task T --label after --start` | `visual.md`, screenshots |
+| VISUAL_QA | agentic-visual-qa | `agentic-dev visual --task T --verify --start` y luego `--judge` | `visual-evidence.json`, `visual-judge.json`, `visual.md` |
 | DOCS | agentic-docs | README/docs/.agent/* solo si cambió algo documentable | notas en `implementation.md` |
 | ARTIFACT | tú | `agentic-dev artifact build T` → publicar `publish/index.html` como artifact → `agentic-dev artifact published T <url>` | `report.md`, `publish/index.html`, URL |
 
-Omitir solo con motivo: `agentic-dev task skip T VISUAL_QA --reason "sin cambios de UI"` (también DOCS).
+Omitir solo con motivo: `agentic-dev task skip T VISUAL_QA --reason "sin cambios de UI"` (también DOCS). Si el diff toca
+UI, el skip se rechaza; con `--no-visible-change` se acepta y la tarea queda sin nivel VERIFICADO.
+**V2.6 — contrato visual**: una tarea `--ui` no sale de PLAN sin `visual-spec.json` (cómo debe verse, escrito antes del
+código; ver skill agentic-visual-qa) ni de VISUAL_QA sin evidencia del código actual y juez independiente PASS. Si el
+usuario dio mockup o captura, va como `reference`. No digas «verificado visualmente» si `advance` no lo aceptó.
 
 **Verificación visual obligatoria**: todo cambio que se ve (web, app Flutter, correo, PDF, página pública) lleva `--ui`
 y pasa VISUAL_QA con capturas `after-*` miradas; tras un deploy, captura también la pantalla en producción

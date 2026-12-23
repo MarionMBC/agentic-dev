@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.6.0 — 2026-12-22
+
+### Verificación visual que no se puede declarar sin hacerla (TASK-009)
+- **Contrato visual** (`visual-spec.json`): cómo debe verse cada pantalla, escrito antes de programar y sellado al salir de
+  PLAN. `visual --init | --verify | --judge | --reseal --reason`.
+- `task advance` no sale de VISUAL_QA sin evidencia que cumpla el contrato, hecha con el código actual, con las capturas
+  intactas y PASS de un juez independiente. Antes salía sin una sola captura.
+- `--verify` compara con la imagen de referencia (pixelmatch: total y por zonas de 48 px, así un botón faltante no se pierde en
+  el promedio) y revisa la geometría: texto cortado, tapado o encimado, imagen rota o deformada, página en blanco,
+  `undefined`/`NaN`, desborde, 4xx/5xx, redirección al login, pantalla inestable, servidor ajeno.
+- El juez demuestra que abrió cada captura con códigos de un solo uso. `visual.judge: "off"` lo desactiva y el reporte lo dice.
+- `task skip VISUAL_QA` se rechaza si el diff toca UI. Con `--no-visible-change` se omite, sin nivel VERIFICADO.
+- Las capturas sueltas fallan con 4xx y avisan si la página terminó en otra ruta.
+- La evidencia debe seguir vigente al cerrar: un cambio de código en DOCS o ARTIFACT obliga a verificar otra vez, y volver a un
+  paso anterior baja el nivel alcanzado.
+- El reporte publicado muestra tablas de verdad (antes salían como texto con barras) y se lee en el teléfono.
+- Las tareas creadas antes de 2.6 conservan las reglas anteriores.
+- **Límites**: no impide que un agente falsifique archivos en disco a propósito, y sin imagen de referencia solo se comprueba
+  lo que el contrato enumera más lo que vea el juez.
+- Actualizar: `cd visual && npm ci` (nuevas: pixelmatch, pngjs).
+
 ## 2.5.0 — 2026-12-14
 
 ### Sin ambientes basura (TASK-008)

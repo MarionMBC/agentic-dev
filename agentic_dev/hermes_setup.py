@@ -170,7 +170,8 @@ def doctor() -> dict:
     plugin_ok = (home / "plugins" / "agentic-dev" / "plugin.yaml").exists()
     code_p, plugins_out = _h("plugins", "list")
     skills_linked = SKILLS_DIR.as_posix() in _config_get("skills.external_dirs").replace("\\", "/")
-    playwright = (PKG_ROOT / "visual" / "node_modules" / "playwright").exists()
+    playwright = (PKG_ROOT / "visual" / "node_modules" / "playwright").exists() and \
+        (PKG_ROOT / "visual" / "node_modules" / "pixelmatch").exists()
     code_s, status = _h("status", timeout=120)
     from .claude_setup import install as _claude_install
     claude_lines = _claude_install(check=True)  # hooks/commands/shims of Claude Code still match this repo?

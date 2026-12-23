@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 
-from . import htmlreport
+from . import htmlreport, visual_contract
 from .gates import STATUS_ICON
 from .taskstate import load, save, task_dir
 from .util import now_iso, redact
@@ -44,7 +45,7 @@ def _demote(body: str) -> str:
 def _git(root: Path, *args: str) -> str:
     try:
         return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=30).stdout.strip()
+                              errors="replace", timeout=30).stdout.rstrip()
     except Exception:
         return ""
 
@@ -54,7 +55,7 @@ def build(root: Path, task_id: str) -> Path:
     d = task_dir(root, task_id)
     base = st.get("git_base")
     changed = _git(root, "status", "--porcelain")
-    diffstat = _git(root, "diff", "--stat", base) if base else _git(root, "diff", "--stat", "HEAD")
+    diffstat = _git(root, "diff", "--stat=48", base) if base else _git(root, "diff", "--stat=48", "HEAD")
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     head = _git(root, "rev-parse", "--short", "HEAD")
     v = st["verification"]
@@ -62,6 +63,15 @@ def build(root: Path, task_id: str) -> Path:
     gates = json.loads((d / "gates.json").read_text(encoding="utf-8")) if (d / "gates.json").exists() else None
     sec = json.loads((d / "security.json").read_text(encoding="utf-8")) if (d / "security.json").exists() else None
     shots = sorted(p.name for p in (d / "screenshots").glob("*.png")) if (d / "screenshots").exists() else []
+
+    unproven = False  # past VISUAL_QA, but the gate would not accept its evidence today
+    if st.get("visual_gate") and (st.get("visual_contract") or (d / visual_contract.EVIDENCE).is_file()):  # says what holds now, not what held when it was verified
+        visual_contract.write_markdown(root, st, d)
+        if visual_contract.outdated_shots(root, st, d):
+            shots = [s for s in shots if not s.startswith(("verify-", "diff-"))]
+
+    if v["verified"] and not visual_contract.proven(root, st, d):
+        unproven, v = True, {**v, "verified": False}
 
     research = st.get("kind") == "research"
     qg = []
@@ -98,7 +108,11 @@ def build(root: Path, task_id: str) -> Path:
     for step, label in ([] if research else [("REVIEW", "code review"), ("VISUAL_QA", "UI review"), ("DOCS", "documentación")]):
         passed = any(h["from"] == step and h["to"] not in ("FIX", "BLOCKED") for h in st["history"])
         if step in st["skipped"]:
-            qg.append(f"- – {label}: omitido — {st['skipped'][step]}")
+            unseen = step == "VISUAL_QA" and v["tested"] and not v["verified"]
+            qg.append(f"- – {label}: omitido — {st['skipped'][step]}"
+                      + (" — el cambio se ve y NO se verificó en pantalla" if unseen else ""))
+        elif step == "VISUAL_QA" and unproven:
+            qg.append(f"- ? {label}: sin evidencia vigente")
         else:
             qg.append(f"- {'✓' if passed else '?'} {label}: {'completado' if passed else 'no completado'}")
     qg.append(f"- ✓ artifact generado: {now_iso()}")
@@ -110,7 +124,7 @@ def build(root: Path, task_id: str) -> Path:
            f"- Estado: **{st['state']}** · Nivel de evidencia: **{level}**",
            f"- Creada: {st['created']} · Reporte: {now_iso()}",
            f"- Git: rama `{branch}` · HEAD `{head}`" + (f" · base `{base}`" if base else ""),
-           f"- Ciclos de fix: {st['fix_cycles']} · intentos por gate: {st['attempts'] or '{}'}", "",
+           f"- Ciclos de fix: {st['fix_cycles']} · intentos por gate: {', '.join(f'{k} {n}' for k, n in st['attempts'].items()) or 'ninguno'}", "",
            ("> Atacado = rutas intentadas · Verificado adversarialmente = un verificador independiente revisó cada "
             "afirmación · + Experimentos = cálculos reproducibles. Solo una prueba formal verificada por máquina "
             "permite afirmar que el problema quedó resuelto." if research else
@@ -127,18 +141,22 @@ def build(root: Path, task_id: str) -> Path:
     if diffstat:
         out += ["```", diffstat, "```", ""]
     if shots:
-        out += ["## Evidencia visual", "", *[f"![{s}](screenshots/{s})" for s in shots], ""]
+        inner = [s for s in shots if re.match(r"verify-.*-panel\d+-\d+\.png$", s)]  # slices of scrolling zones, for the judge
+        out += ["## Evidencia visual", "", *[f"![{s}](screenshots/{s})" for s in shots if s not in inner], ""]
+        if inner:
+            out += [f"Además, {len(inner)} capturas de zonas con desplazamiento propio en `screenshots/`: las revisa el juez.", ""]
     fixes = [h for h in st["history"] if h["to"] in ("FIX", "BLOCKED")]
     if fixes:
         out += ["## Errores encontrados", "", *[f"- {h['at']} · {h['from']} → {h['to']}: {redact(h['note'])}" for h in fixes], ""]
     if st["commands"]:
-        out += ["## Comandos relevantes", "", *[f"- `{redact(c['cmd'])}` → exit {c['exit_code']}" for c in st["commands"][-40:]], ""]
+        runs = Counter((redact(c["cmd"]), c["exit_code"]) for c in st["commands"][-40:])
+        out += ["## Comandos relevantes", "", *[f"- `{cmd}` → exit {code}" + (f" ({n} veces)" if n > 1 else "") for (cmd, code), n in runs.items()], ""]
     out += ["## Timeline", "", *[f"- {h['at']} {h['from'] or '·'} → {h['to']} {redact(h['note'])}" for h in st["history"]], ""]
     for fname, title in [("pending.md", "Pendientes"), ("risks.md", "Riesgos conocidos")]:
         if (d / fname).exists():
             out += [f"## {title}", "", _demote(redact((d / fname).read_text(encoding="utf-8"))).strip(), ""]
     if not research:
-        out += ["## Sugerencia git (no ejecutado)", "", f"- Rama: `{st.get('suggested_branch') or 'feat/' + st['dir'].split('-', 3)[-1][:40]}`",
+        out += ["## Sugerencia git (no ejecutado)", "", f"- Rama: `{st.get('branch') or st.get('suggested_branch') or 'feat/' + st['dir'].split('-', 3)[-1][:40]}`",
                 f"- Commit: `{st.get('suggested_commit') or st['title']}`", ""]
     if st.get("artifact_url"):
         out += ["## Artifact publicado", "", f"- {st['artifact_url']}", ""]
@@ -146,6 +164,7 @@ def build(root: Path, task_id: str) -> Path:
     rp.write_text("\n".join(out), encoding="utf-8")
     index, extra = htmlreport.build_html(d, f"{st['id']} — {st['title']}")
     st["report_built"] = now_iso()
+    st["report_verified"] = bool(v["verified"])
     st["report_html"] = str(index)
     st["report_html_extra"] = [str(p) for p in extra]
     save(root, st)

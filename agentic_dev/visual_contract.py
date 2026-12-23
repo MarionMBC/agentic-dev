@@ -221,9 +221,11 @@ def _common(d: Path) -> str | None:
     return _git(d, "rev-parse", "--path-format=absolute", "--git-common-dir") if (d / ".git").exists() else None
 
 
-def _runs_commands(d: Path) -> bool:
-    """A nested repository brings its own config, and `git add` runs the filters named there: read those files without git."""
-    return bool(_git(d, "config", "--local", "--get-regexp", r"^(filter|include|includeif|extensions\.worktreeconfig)"))
+def _nested(d: Path) -> list[str]:
+    """A nested repository brings its own config, and `git add` can run commands named there (filters, a lazy fetch):
+    git only lists its files, the hashes are ours."""
+    out = _git(d, "ls-files", "-co", "--exclude-standard", "-z")
+    return _walk(d, None if out is None else [n for n in out.split("\0") if n])
 
 
 def _tree(top: Path) -> list[str] | None:
@@ -251,10 +253,7 @@ def _tree(top: Path) -> list[str] | None:
         # submodule or nested repository: git only gives its commit, and it can have uncommitted changes
         if ln.startswith("160000 ") and _common(top / name) == _common(top):
             continue  # a worktree of this same repository: somebody else's work
-        inner = None
-        if ln.startswith("160000 ") and (top / name / ".git").exists():
-            inner = None if _runs_commands(top / name) else _tree(top / name)
-            inner = _walk(top / name, None) if inner is None else inner
+        inner = _nested(top / name) if ln.startswith("160000 ") and (top / name / ".git").exists() else None
         rows += [ln] if inner is None else [r.replace("\t", f"\t{name}/", 1) for r in inner]
     return rows
 

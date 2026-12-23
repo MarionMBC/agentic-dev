@@ -374,7 +374,21 @@ def test_fingerprint_never_runs_what_a_nested_repo_configures(repo):
     a = vc.fingerprint(repo)
     git(inner, "config", "filter.x.clean", f"touch '{ran}'; cat")
     (inner / "index.html").write_text("b", encoding="utf-8")
-    assert vc.fingerprint(repo) != a
+    b = vc.fingerprint(repo)
+    assert b != a
+    (inner / ".git" / "info" / "exclude").write_text(".cache/\n", encoding="utf-8")
+    (inner / ".cache").mkdir()
+    (inner / ".cache" / "x.html").write_text("x", encoding="utf-8")
+    assert vc.fingerprint(repo) == b  # its own ignore rules hold
+    # partial clone with a missing blob: `git add` would fetch it with the command of its config
+    for k, v in {"core.repositoryformatversion": "1", "extensions.partialClone": "origin", "remote.origin.promisor": "true",
+                 "remote.origin.url": "ssh://x.invalid/r", "core.sshCommand": f"touch '{ran}'; false"}.items():
+        git(inner, "config", k, v)
+    for obj in [f for f in (inner / ".git" / "objects").rglob("*") if f.is_file()]:
+        obj.chmod(0o666)
+        obj.unlink()
+    (inner / "index.html").write_text("c", encoding="utf-8")
+    assert vc.fingerprint(repo) != b
     assert not Path(ran).exists()
 
 

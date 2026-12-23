@@ -225,9 +225,14 @@ async function webScreen(browser, sc, vp) {
     const want = where(new URL(sc.final_path || target, job.url));
     if (landed !== want) bad('redireccion', `se pidió ${want} y terminó en ${landed}`);
     for (const s of sc.steps || []) {
-      // what was on screen before the last action: a menu that it opened may cover text, the rest may not
+      // what this view showed before the steps touched it: a menu they opened may cover text, the rest may not
       if (!/^(wait_for|wait_url|goto)$/.test(Object.keys(s)[0])) {
-        await page.evaluate(() => { window.__before = new WeakSet([...document.querySelectorAll('*')].filter((x) => x.checkVisibility({ opacityProperty: true, visibilityProperty: true }))); });
+        await page.evaluate(() => {
+          const at = location.pathname + location.hash;
+          if (window.__before && window.__beforeAt === at) return;
+          window.__beforeAt = at;
+          window.__before = new WeakSet([...document.querySelectorAll('*')].filter((x) => x.checkVisibility({ opacityProperty: true, visibilityProperty: true })));
+        });
       }
       await step(page, s);
     }

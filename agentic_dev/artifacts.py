@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import htmlreport
+from . import htmlreport, visual_contract
 from .gates import STATUS_ICON
 from .taskstate import load, save, task_dir
 from .util import now_iso, redact
@@ -54,7 +54,7 @@ def build(root: Path, task_id: str) -> Path:
     d = task_dir(root, task_id)
     base = st.get("git_base")
     changed = _git(root, "status", "--porcelain")
-    diffstat = _git(root, "diff", "--stat", base) if base else _git(root, "diff", "--stat", "HEAD")
+    diffstat = _git(root, "diff", "--stat=48", base) if base else _git(root, "diff", "--stat=48", "HEAD")
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     head = _git(root, "rev-parse", "--short", "HEAD")
     v = st["verification"]
@@ -62,6 +62,11 @@ def build(root: Path, task_id: str) -> Path:
     gates = json.loads((d / "gates.json").read_text(encoding="utf-8")) if (d / "gates.json").exists() else None
     sec = json.loads((d / "security.json").read_text(encoding="utf-8")) if (d / "security.json").exists() else None
     shots = sorted(p.name for p in (d / "screenshots").glob("*.png")) if (d / "screenshots").exists() else []
+
+    if (d / visual_contract.EVIDENCE).is_file():  # says what holds now, not what held when it was verified
+        visual_contract.write_markdown(root, st, d)
+        if visual_contract.outdated_shots(root, st, d):
+            shots = [s for s in shots if not s.startswith(("verify-", "diff-"))]
 
     research = st.get("kind") == "research"
     qg = []

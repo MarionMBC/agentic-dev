@@ -27,7 +27,7 @@ p,li{overflow-wrap:anywhere}ul{padding-left:1.3em}code{background:var(--code);pa
 pre{background:var(--code);padding:12px 14px;border-radius:8px;overflow:auto;font-size:.85rem;line-height:1.45}pre code{padding:0;background:none}
 blockquote{margin:12px 0;padding:8px 14px;border-left:3px solid var(--line);color:var(--mut)}
 figure{margin:0}img{max-width:100%;height:auto;border:1px solid var(--line);border-radius:8px;display:block;margin:10px 0 4px}
-.cap{color:var(--mut);font-size:.85rem;margin-bottom:18px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+img.phone{max-width:min(100%,390px)}.cap{color:var(--mut);font-size:.85rem;margin-bottom:18px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
 a{color:inherit}
 .tw{overflow-x:auto;margin:12px 0}table{border-collapse:collapse;font-size:.9rem;min-width:100%}
 th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;overflow-wrap:break-word}th{color:var(--mut);font-weight:600}
@@ -38,23 +38,25 @@ th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;verti
 
 
 def _no_ctl(s: str) -> str:
-    """The placeholder characters (\\0 images, \\x01 links) never reach the output, not even inside code."""
-    return s.replace("\0", "").replace("\x01", "")
+    """The placeholder characters (\\0 images, \\x01 links, \\x02 code) never reach the output, not even inside code."""
+    return s.replace("\0", "").replace("\x01", "").replace("\x02", "")
 
 
 def _inline(text: str, img_src) -> str:
-    out, pos = [], 0
-    for m in re.finditer(r"`([^`]+)`", text):
-        out.append(_inline_plain(text[pos:m.start()], img_src))
-        out.append(f"<code>{html.escape(_no_ctl(m.group(1)))}</code>")
-        pos = m.end()
-    out.append(_inline_plain(text[pos:], img_src))
-    return "".join(out)
+    codes: list[str] = []  # placeholders, so that **bold with `code` inside** is still bold
+
+    def code(m):
+        codes.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"\x02{len(codes) - 1}\x02"
+
+    t = _inline_plain(re.sub(r"`([^`]+)`", code, _no_ctl(text)), img_src)
+    return re.sub(r"\x02(\d+)\x02", lambda m: codes[int(m.group(1))], t)
 
 
 def _inline_plain(text: str, img_src) -> str:
+    """`text` comes from _inline: control characters already removed, except its own code placeholders."""
     # \0 marks images and \1 marks links below: never taken from the input, so the two cannot be confused
-    t = html.escape(_no_ctl(text), quote=True)  # quotes too: a link cannot break out of href="…"
+    t = html.escape(text, quote=True)  # quotes too: a link cannot break out of href="…"
     figs: list[str] = []  # built last: link/bold rules must never run over an image's generated attributes
 
     def img(m):
@@ -66,9 +68,10 @@ def _inline_plain(text: str, img_src) -> str:
         resolved = img_src(src)
         if resolved is None:  # not one of the task's own screenshots: shown as text, never fetched or embedded
             return f'<span class="cap">[imagen omitida: {html.escape(src)}]</span>'
-        return f'<figure><img alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
+        phone = ' class="phone"' if "mobile" in alt else ""
+        return f'<figure><img{phone} alt="{alt}" src="{html.escape(resolved)}" loading="lazy"><figcaption class="cap">{alt}</figcaption></figure>'
 
-    t = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", img, t)
+    t = re.sub(r"!\[([^\]\x02]*)\]\(([^)\s\x02]+)\)", img, t)
     # \0 excluded: an image placeholder inside a link would put a <figure> (and its quotes) into href="…"
     links: list[str] = []  # placeholders too: bold must not run inside href="…"
 
@@ -77,7 +80,7 @@ def _inline_plain(text: str, img_src) -> str:
         links.append(f'<a href="{m.group(2)}">{text}</a>')
         return f"\x01{len(links) - 1}\x01"
 
-    t = re.sub(r"(?<!!)\[([^\]\0\x01]+)\]\((https?://[^)\s\0\x01]+)\)", link, t)
+    t = re.sub(r"(?<!!)\[([^\]\0\x01]+)\]\((https?://[^)\s\0\x01\x02]+)\)", link, t)
     t = re.sub(r"\*\*([^*\0\x01]+)\*\*", r"<strong>\1</strong>", t)
     for sym, cls in (("✓", "ok"), ("✗", "bad"), ("?", "warn")):
         t = re.sub(rf"^{re.escape(sym)} ", f'<span class="{cls}">{sym}</span> ', t)

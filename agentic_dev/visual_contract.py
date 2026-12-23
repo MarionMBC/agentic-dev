@@ -545,6 +545,24 @@ def judge(root: Path, st: dict, td: Path, model: str | None, isolation: str, wsl
 
 
 # ------------------------------------------------------------------ report
+def outdated_shots(root: Path, st: dict, td: Path) -> bool:
+    """The verify-*/diff-* captures of the task do not show the current code: never publish them as evidence."""
+    return (td / EVIDENCE).is_file() and bool(set(evidence_problems(root, st, td)) - {"la última verificación falló"}) \
+        and bool(_read(td / EVIDENCE).get("ok"))
+
+
+def write_markdown(root: Path, st: dict, td: Path) -> None:
+    """visual.md is always derived from the JSON evidence, at the moment it is read."""
+    try:
+        results = json.loads((td / "visual.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        results = []
+    contract = markdown(root, st, td)
+    if results or contract:
+        body = visual.visual_markdown(results) if results else "# Visual QA\n"
+        (td / "visual.md").write_text(body + ("\n" + contract if contract else ""), encoding="utf-8")
+
+
 def markdown(root: Path, st: dict, td: Path) -> str:
     c, ev, j = _read(td / SPEC), _read(td / EVIDENCE), _read(td / JUDGE)
     if not ev:
@@ -552,8 +570,10 @@ def markdown(root: Path, st: dict, td: Path) -> str:
     esc = lambda s: re.sub(r"\s+", " ", str(s)).replace("|", "\\|")  # noqa: E731
     seal_ = st.get("visual_contract") or {}
     refs = any(s.get("reference") for s in c.get("screens") or [])
+    stale = evidence_problems(root, st, td) if ev.get("ok") else []  # it passed once: does it still say something?
     out = ["## Contrato visual", "",
-           f"- Resultado: **{'CUMPLE' if ev.get('ok') else 'NO CUMPLE'}** · {ev.get('at')}",
+           f"- Resultado: **{'SIN VALIDEZ' if stale else 'CUMPLE' if ev.get('ok') else 'NO CUMPLE'}** · verificado {ev.get('at')}",
+           *[f"- La verificación ya no vale: {esc(x)}" for x in stale],
            f"- Contrato sellado: {seal_.get('at', 'no')} (en {seal_.get('in', '-')})" + (f" · {seal_['note']}" if seal_.get("note") else ""),
            "- Comparado con imagen de referencia: " + ("sí" if refs else "**no**") + (f" · {esc(c['design_source'])}" if c.get("design_source") else "")]
     if ev.get("existing_server"):
@@ -567,7 +587,7 @@ def markdown(root: Path, st: dict, td: Path) -> str:
         ref = s.get("reference")
         cell = "-" if not ref else ref.get("why") or f"difiere {ref['ratio'] * 100:.2f}% · peor zona {ref['local'] * 100:.0f}%"
         n = len(s.get("checks") or [])
-        out.append(f"| {s['id']} | {s['viewport']} | {', '.join(s.get('ac') or []) or '-'} | {'✓' if s.get('ok') else '✗'} | "
+        out.append(f"| {s['id']} | {s['viewport']} | {', '.join(s.get('ac') or []) or '-'} | {'?' if stale else '✓' if s.get('ok') else '✗'} | "
                    f"{sum(x['ok'] for x in s.get('checks') or [])}/{n} | {esc(cell)} | {s.get('shot') or '-'} |")
     for key, title in (("problems", "Problemas"), ("warnings", "Avisos (no bloquean)")):
         rows = [f"- {s['id']}/{s['viewport']} · {p['rule']}: {esc(p['detail'])}" for s in ev.get("screens") or [] for p in s.get(key) or []]
@@ -578,7 +598,9 @@ def markdown(root: Path, st: dict, td: Path) -> str:
     if ignored:
         out += ["", "### Zonas que NO se comprobaron", "", *ignored]
     out += ["", "### Juez independiente", ""]
-    if j:
+    if j and (stale or j.get("evidence") != _sha(td / EVIDENCE)):
+        out.append("- pendiente: el último veredicto es de otra evidencia")
+    elif j:
         out += [f"- {j.get('verdict') or 'SIN VEREDICTO VÁLIDO'} · {j.get('model')} · abrió todas las capturas: {'sí' if j.get('opened_all') else 'no'}",
                 *[f"- {f.get('severity')} · {esc(f.get('file', ''))}: {esc(f.get('issue', ''))}" for f in j.get("findings") or []]]
     else:

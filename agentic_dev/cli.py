@@ -714,11 +714,7 @@ def cmd_rules(a) -> int:
 
 
 def _write_visual_md(root: Path, td: Path, tid: str) -> None:
-    f = td / "visual.json"
-    results = json.loads(f.read_text(encoding="utf-8")) if f.exists() else []
-    contract = visual_contract.markdown(root, taskstate.load(root, tid), td)
-    body = visual.visual_markdown(results) if results or not contract else "# Visual QA\n"
-    (td / "visual.md").write_text(body + ("\n" + contract if contract else ""), encoding="utf-8")
+    visual_contract.write_markdown(root, taskstate.load(root, tid), td)
 
 
 def _visual_contract(root: Path, td: Path | None, a, vcfg: dict) -> int:

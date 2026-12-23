@@ -393,6 +393,11 @@ def run_security(root: Path, only: list[str] | None = None, fail_on: str = "high
     return results
 
 
+def _short(t: str, n: int = 140) -> str:
+    t = " ".join(t.split())
+    return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + "…"
+
+
 def security_markdown(res: dict) -> str:
     c = res["counts"]
     lines = ["# Security review (automático)", "", f"Ejecutado: {res['ran_at']} · umbral bloqueante: `{res['fail_on']}` · estado: **{res['status']}**", "",
@@ -422,7 +427,7 @@ def security_markdown(res: dict) -> str:
     if all_f:
         lines += ["## Hallazgos", "", "| Sev | Tipo | ID | Archivo:línea | Detalle |", "|---|---|---|---|---|"]
         for f in all_f[:200]:
-            lines.append(f"| {f['severity']} | {f['category']} | {f['id']} | {f['file']}:{f['line'] or ''} | {str(f['title']).replace('|', '/')[:140]} |")
+            lines.append(f"| {f['severity']} | {f['category']} | {f['id']} | {f['file']}:{f['line'] or ''} | {_short(str(f['title']).replace('|', '/'))} |")
         if len(all_f) > 200:
             lines.append(f"\n… {len(all_f) - 200} hallazgos más omitidos.")
     lines += ["", "## Revisión manual (Security Agent)", "",

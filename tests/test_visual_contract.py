@@ -396,6 +396,24 @@ def test_port_taken_before_starting_is_not_our_server(repo, site, tmp_path):
     assert not r["ok"] and r["usage"] and port in r["error"]
 
 
+def test_report_never_shows_old_evidence_as_valid(repo):
+    from agentic_dev import artifacts
+    tid, td = passed(repo)
+    body = artifacts.build(repo, tid).read_text(encoding="utf-8")
+    assert "**CUMPLE**" in body and "(screenshots/verify-clientes-desktop.png)" in body
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    body = artifacts.build(repo, tid).read_text(encoding="utf-8")
+    assert "**SIN VALIDEZ**" in body and "código cambió" in body and "**CUMPLE**" not in body
+    assert "(screenshots/verify-" not in body and "otra evidencia" in body
+
+
+def test_report_bold_around_code_and_no_injection_through_it():
+    from agentic_dev.htmlreport import md_to_html
+    assert "<strong>base <code>a&lt;b</code></strong>" in md_to_html("**base `a<b`**")
+    h = md_to_html('[x`"onclick=y`](http://a/`"b`) ![`"z`](screenshots/a.png) \x020\x02')
+    assert "\x02" not in h and "href" not in h and "<img" not in h
+
+
 def test_report_renders_tables_wrapped_items_and_hides_markers():
     from agentic_dev.htmlreport import md_to_html
     h = md_to_html("<!-- gates -->\n| Gate | Nota |\n|---|---|\n| test | a \\| b <script> |\n\n- uno\n  sigue\n- dos\n\na | b\n")
@@ -417,8 +435,9 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
         "lista": page("<h1>Hola</h1><main style='height:500px;overflow:auto'>" + "<p>fila</p>" * 900 + "</main>"
                       + "<div style='height:60px;overflow:auto;width:90px'><p>uno</p><p>dos</p><p>tres</p></div>" * 12),
         "menu": page("<header style='position:fixed;top:0;left:0;right:0;height:40px;background:#fff'><button id=b onclick=\"m.hidden=false\">Menú</button>"
-                     "<ul id=m hidden style='position:absolute;top:40px;left:0;margin:0;background:#fff'><li>Uno</li><li>Dos</li><li>Tres</li></ul></header>"
-                     "<h1 style='margin:44px 0 0'>Hola</h1><p>Texto</p>"),
+                     "<ul id=m hidden style='position:absolute;top:40px;left:0;margin:0;background:#fff'><li>Uno</li><li>Dos</li><li>Tres</li></ul></header><div style='position:relative'><button id=d onclick=\"dd.hidden=false\">Filtro</button>"
+                     "<div id=dd hidden style='position:absolute;top:22px;left:0;width:300px;height:120px;background:#fff'><input id=q></div></div>"
+                     "<h1>Hola</h1><p>Texto</p>", "body{padding-top:44px}"),
         "bien": page("<header style='position:sticky;top:0;background:rgba(255,255,255,.4)'>Menú principal</header><h1>Hola</h1>"
                      "<aside style='position:fixed;right:0;top:0;width:300px;transform:translateX(100%)'>Panel cerrado</aside>"
                      "<div id=alto style='height:2600px'>" + "<p>Pan nan con ajo</p>" * 60 + "</div>", "body{overflow-x:hidden}"),
@@ -428,7 +447,9 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
     for n, h in pages.items():
         (repo / f"{n}.html").write_text(h, encoding="utf-8")
         screens.append({"id": n, "path": f"/{n}.html" + ("#/clientes" if n == "hash" else ""), "viewports": ["desktop"], "expect": exp})
-    screens[6]["steps"] = [{"click": "#b"}]
+    screens[6]["steps"] = [{"click": "#b"}, {"press": {"selector": "#b", "key": "Escape"}}]
+    screens.append({"id": "filtro", "path": "/menu.html", "viewports": ["desktop"], "expect": [{"visible": "#q"}],
+                    "steps": [{"click": "#d"}, {"fill": {"selector": "#q", "value": "ana"}}]})
     screens[3].update(steps=[{"fill": {"selector": "#c", "env": "CLAVE_E2E"}}], expect=[{"value": {"selector": "#c", "equals": "otra"}}])
     screens[7]["expect"] = [{"visible": "#alto"}]
     tid, td = new(repo)
@@ -443,7 +464,7 @@ def test_review_findings_hash_routes_panels_and_drawers(repo, site, monkeypatch)
     secret = got.pop("s3creto-largo")  # a screen named like the secret keeps its name; its texts do not show it, cut or encoded
     texts = json.dumps([secret["problems"], secret["warnings"], secret["checks"]])
     assert {"expectativa", "consola"} <= {p["rule"] for p in secret["problems"]} and "s3c" not in texts and secret["shot"] in ev["shots"]
-    for ok in ("bien", "raiz", "lista", "menu"):
+    for ok in ("bien", "raiz", "lista", "menu", "filtro"):
         assert got[ok]["ok"], (ok, got[ok]["problems"])
     assert any(w["rule"] == "revisado-por-muestras" for w in got["lista"]["warnings"]) and len(got["lista"]["extra"]) <= 12
 

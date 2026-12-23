@@ -68,9 +68,9 @@ def build(root: Path, task_id: str) -> Path:
         visual_contract.write_markdown(root, st, d)
         if visual_contract.outdated_shots(root, st, d):
             shots = [s for s in shots if not s.startswith(("verify-", "diff-"))]
-        unproven = "VISUAL_QA" not in st["skipped"] and visual_contract.required(root, st) \
-            and bool(visual_contract.gate_problems(root, st, d))
-        v = {**v, "verified": v["verified"] and not unproven}
+
+    if v["verified"] and not visual_contract.proven(root, st, d):
+        unproven, v = True, {**v, "verified": False}
 
     research = st.get("kind") == "research"
     qg = []
@@ -159,6 +159,7 @@ def build(root: Path, task_id: str) -> Path:
     rp.write_text("\n".join(out), encoding="utf-8")
     index, extra = htmlreport.build_html(d, f"{st['id']} — {st['title']}")
     st["report_built"] = now_iso()
+    st["report_verified"] = bool(v["verified"])
     st["report_html"] = str(index)
     st["report_html_extra"] = [str(p) for p in extra]
     save(root, st)

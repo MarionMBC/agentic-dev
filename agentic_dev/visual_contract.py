@@ -392,6 +392,17 @@ def gate_problems(root: Path, st: dict, td: Path) -> list[str]:
     return []
 
 
+def proven(root: Path, st: dict, td: Path) -> bool:
+    """Would the visual side of this task be accepted right now? The only answer to that question: the report asks here."""
+    if not st.get("visual_gate"):
+        return True
+    if st["state"] == "DONE":  # settled at closing; only a changed contract or evidence can still undo it
+        return bool(st["verification"]["verified"]) and not (st.get("visual_contract") and evidence_problems(root, st, td))
+    if not required(root, st):
+        return True
+    return "VISUAL_QA" not in st["skipped"] and not gate_problems(root, st, td)
+
+
 # ------------------------------------------------------------------ verify
 def _render_images(root: Path, contract: dict) -> dict[str, str]:
     """Run each `image` screen's command and make sure the PNG was written by that run. id -> problem."""
@@ -443,9 +454,12 @@ def verify(root: Path, st: dict, td: Path, url: str | None, dev_command: str | N
     img_bad = _render_images(root, contract)
     before = fingerprint(root)  # after rendering: a regenerated golden is part of the source being verified
 
-    def run(live_url: str) -> dict:
+    def forget() -> None:  # evidence of an earlier run never survives a new one that did start
         for old in [*shots.glob("verify-*.png"), *shots.glob("diff-*.png"), td / EVIDENCE, td / JUDGE]:
-            old.unlink(missing_ok=True)  # evidence of an earlier run never survives a new one that did start
+            old.unlink(missing_ok=True)
+
+    def run(live_url: str) -> dict:
+        forget()
         with tempfile.TemporaryDirectory(prefix="agentic-visual-") as tmp:
             job, res = Path(tmp) / "job.json", Path(tmp) / "result.json"
             job.write_text(json.dumps({"url": live_url, "contract": contract, "taskDir": str(td), "root": str(root),
@@ -466,6 +480,8 @@ def verify(root: Path, st: dict, td: Path, url: str | None, dev_command: str | N
         r = run("http://localhost")
     if r.get("usage"):
         return {**r, "screens": []}
+    if not r.get("screens"):
+        forget()
     for s in r.get("screens") or []:
         if s["id"] in img_bad:
             s["ok"] = False
@@ -565,7 +581,7 @@ def write_markdown(root: Path, st: dict, td: Path) -> None:
         f = td / "visual.md"
         old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
         before, _, rest = old.partition(MARK[0])
-        notes = [before, rest.partition(MARK[1])[2]] if rest else ["", "" if old.startswith("# Visual QA") else old]
+        notes = [before, rest.partition(MARK[1])[2]] if rest else ["", "" if "| Viewport | Ruta |" in old else old]
         block = f"{MARK[0]}\n{body}" + ("\n" + contract if contract else "") + MARK[1]
         f.write_text("\n\n".join(x.strip() for x in (notes[0], block, notes[1]) if x.strip()) + "\n", encoding="utf-8")
 
@@ -580,7 +596,8 @@ def markdown(root: Path, st: dict, td: Path) -> str:
     refs = any(s.get("reference") for s in c.get("screens") or [])
     stale = evidence_problems(root, st, td) if ev.get("ok") else []  # it passed once: does it still say something?
     out = ["## Contrato visual", "",
-           f"- Resultado: **{'SIN VALIDEZ' if stale else 'CUMPLE' if ev.get('ok') else 'NO CUMPLE'}** · verificado {ev.get('at')}",
+           f"- Resultado: **{'SIN VALIDEZ' if stale else 'CUMPLE' if ev.get('ok') else 'NO CUMPLE'}** · verificado {ev.get('at')}"
+           + (" · vigente al cerrar la tarea; el código pudo cambiar después" if st.get("state") == "DONE" and not stale else ""),
            *[f"- La verificación ya no vale: {esc(x)}" for x in stale],
            f"- Contrato sellado: {seal_.get('at', 'no')} (en {seal_.get('in', '-')})" + (f" · {seal_['note']}" if seal_.get("note") else ""),
            "- Comparado con imagen de referencia: " + ("sí" if refs else "**no**") + (f" · {esc(c['design_source'])}" if c.get("design_source") else "")]

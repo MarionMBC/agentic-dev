@@ -155,6 +155,8 @@ def advance(root: Path, task_id: str, note: str = "") -> dict:
         st["verification"]["verified"] = False
     elif (cur == verified and not (research and verified in st["skipped"])) or (not research and pipe[pipe.index(cur) + 1] == verified and verified in st["skipped"]):
         st["verification"]["verified"] = True
+    if cur == "ARTIFACT" and st.get("report_verified") and not st["verification"]["verified"]:
+        raise TransitionError("el reporte dice VERIFICADO y la tarea ya no lo está: `agentic-dev artifact build` y publicarlo de nuevo")
     _log(st, cur, nxt, note)
     save(root, st)
     return st

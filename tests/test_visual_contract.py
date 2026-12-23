@@ -425,6 +425,32 @@ def test_report_header_notes_and_a_run_that_never_started(repo, site, monkeypatc
     assert "**SIN VERIFICAR**" in report()
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_ui_added_after_the_gate_never_reads_verified(repo, skip):
+    from agentic_dev import artifacts
+    tid, _ = new(repo, ui=None)
+    if skip:
+        taskstate.skip(repo, tid, "VISUAL_QA", "solo backend")
+    to(repo, tid, "ARTIFACT")
+    assert "Nivel de evidencia: **VERIFICADO**" in artifacts.build(repo, tid).read_text(encoding="utf-8")
+    (repo / "index.html").write_text("otra", encoding="utf-8")
+    with pytest.raises(taskstate.TransitionError, match="el reporte dice VERIFICADO" if skip else "visual-spec.json"):
+        taskstate.advance(repo, tid)
+    assert "Nivel de evidencia: **PROBADO**" in artifacts.build(repo, tid).read_text(encoding="utf-8")
+    if skip:
+        assert taskstate.advance(repo, tid)["verification"]["verified"] is False
+
+
+def test_unreachable_app_leaves_no_old_captures_and_keeps_handwritten_notes(repo):
+    tid, td = passed(repo)
+    (td / "visual.md").write_text("# Visual QA\n\nAC9: revisado en impresora.\n", encoding="utf-8")
+    ev = vc.verify(repo, taskstate.load(repo, tid), td, "http://127.0.0.1:9", None, False)
+    assert not ev["ok"] and not list((td / "screenshots").glob("verify-*"))
+    vc.write_markdown(repo, taskstate.load(repo, tid), td)
+    text = (td / "visual.md").read_text(encoding="utf-8")
+    assert "AC9" in text and "NO CUMPLE" in text
+
+
 def test_closed_task_keeps_its_report_when_the_code_moves_on(repo):
     from agentic_dev import artifacts
     tid, _ = passed(repo)

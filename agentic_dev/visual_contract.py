@@ -600,7 +600,7 @@ def markdown(root: Path, st: dict, td: Path) -> str:
     if not ev:
         return ("## Contrato visual\n\n- Resultado: **SIN VERIFICAR** · no hay evidencia del contrato\n\n### Juez independiente\n\n- pendiente\n"
                 if st.get("visual_contract") else "")
-    esc = lambda s: re.sub(r"\s+", " ", str(s)).replace("|", "\\|")  # noqa: E731
+    esc = lambda s: re.sub(r"\s+", " ", str(s))  # noqa: E731
     seal_ = st.get("visual_contract") or {}
     refs = any(s.get("reference") for s in c.get("screens") or [])
     stale = evidence_problems(root, st, td) if ev.get("ok") else []  # it passed once: does it still say something?

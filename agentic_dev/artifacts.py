@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 from . import htmlreport, visual_contract
@@ -123,7 +124,7 @@ def build(root: Path, task_id: str) -> Path:
            f"- Estado: **{st['state']}** · Nivel de evidencia: **{level}**",
            f"- Creada: {st['created']} · Reporte: {now_iso()}",
            f"- Git: rama `{branch}` · HEAD `{head}`" + (f" · base `{base}`" if base else ""),
-           f"- Ciclos de fix: {st['fix_cycles']} · intentos por gate: {st['attempts'] or '{}'}", "",
+           f"- Ciclos de fix: {st['fix_cycles']} · intentos por gate: {', '.join(f'{k} {n}' for k, n in st['attempts'].items()) or 'ninguno'}", "",
            ("> Atacado = rutas intentadas · Verificado adversarialmente = un verificador independiente revisó cada "
             "afirmación · + Experimentos = cálculos reproducibles. Solo una prueba formal verificada por máquina "
             "permite afirmar que el problema quedó resuelto." if research else
@@ -148,7 +149,8 @@ def build(root: Path, task_id: str) -> Path:
     if fixes:
         out += ["## Errores encontrados", "", *[f"- {h['at']} · {h['from']} → {h['to']}: {redact(h['note'])}" for h in fixes], ""]
     if st["commands"]:
-        out += ["## Comandos relevantes", "", *[f"- `{redact(c['cmd'])}` → exit {c['exit_code']}" for c in st["commands"][-40:]], ""]
+        runs = Counter((redact(c["cmd"]), c["exit_code"]) for c in st["commands"][-40:])
+        out += ["## Comandos relevantes", "", *[f"- `{cmd}` → exit {code}" + (f" ({n} veces)" if n > 1 else "") for (cmd, code), n in runs.items()], ""]
     out += ["## Timeline", "", *[f"- {h['at']} {h['from'] or '·'} → {h['to']} {redact(h['note'])}" for h in st["history"]], ""]
     for fname, title in [("pending.md", "Pendientes"), ("risks.md", "Riesgos conocidos")]:
         if (d / fname).exists():

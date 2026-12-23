@@ -397,7 +397,8 @@ def proven(root: Path, st: dict, td: Path) -> bool:
     if not st.get("visual_gate"):
         return True
     if st["state"] == "DONE":  # settled at closing; only a changed contract or evidence can still undo it
-        return bool(st["verification"]["verified"]) and not (st.get("visual_contract") and evidence_problems(root, st, td))
+        return bool(st["verification"]["verified"]) and not (
+            st.get("visual_contract") and "VISUAL_QA" not in st["skipped"] and evidence_problems(root, st, td))
     if not required(root, st):
         return True
     return "VISUAL_QA" not in st["skipped"] and not gate_problems(root, st, td)

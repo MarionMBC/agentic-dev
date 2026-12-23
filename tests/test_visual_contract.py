@@ -451,6 +451,20 @@ def test_unreachable_app_leaves_no_old_captures_and_keeps_handwritten_notes(repo
     assert "AC9" in text and "NO CUMPLE" in text
 
 
+def test_closed_task_with_an_accepted_skip_keeps_its_level_despite_a_contract(repo):
+    from agentic_dev import artifacts
+    tid, td = new(repo, ui=None)
+    contract(td)
+    st = taskstate.load(repo, tid)
+    vc.seal(st, td, "se pensaba tocar la pantalla")
+    taskstate.save(repo, st)
+    taskstate.skip(repo, tid, "VISUAL_QA", "al final solo backend")
+    to(repo, tid, "ARTIFACT")
+    artifacts.build(repo, tid)
+    assert taskstate.advance(repo, tid)["verification"]["verified"] is True
+    assert "Nivel de evidencia: **VERIFICADO**" in artifacts.build(repo, tid).read_text(encoding="utf-8")
+
+
 def test_closed_task_keeps_its_report_when_the_code_moves_on(repo):
     from agentic_dev import artifacts
     tid, _ = passed(repo)

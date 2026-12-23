@@ -40,12 +40,12 @@ UI_SNIFF = {
     ".swift": r"\bimport\s+(SwiftUI|UIKit)", ".kt": r"@Composable|setContentView",
 }
 UI_SNIFF.update({".mjs": UI_SNIFF[".js"], ".cjs": UI_SNIFF[".js"], ".mts": UI_SNIFF[".ts"]})
-_COMMENT = re.compile(r"/\*.*?\*/|^\s*(//|#(?!\[)).*$", re.DOTALL | re.MULTILINE)
+_COMMENT = re.compile(r"/\*[\s\S]*?\*/|^[ \t]*(//|#(?!\[)).*$", re.MULTILINE)
 _PKG = r"^((apps|packages|libs|services)/[^/]+/)?"
 # test folders at any depth, unless a router makes them pages (src/pages/tests/index.vue)
-NOT_UI = re.compile(_PKG + r"(coverage|docs?)/|(^|/)(__tests__|e2e|test_driver|integration_test|\.agent)/|"
+NOT_UI = re.compile(_PKG + r"(coverage|docs?)/|(^|/)(__tests__|e2e|test_driver|integration_test|\.agent|src/(test|androidTest))/|"
                     r"^(?!(.*/)?(pages|app|routes)/(.*/)?tests?/)(.*/)?tests?/|\.(test|spec|stories)\.\w+$|_test\.dart$", re.IGNORECASE)
-_DOC = re.compile(r"(^|/)(readme|changelog|contributing|license|security|agents|claude|gemini|notes?)[^/]*\.(md|txt)$|(^|/)docs?/.*\.(md|txt)$|" + _PKG + r"docs?/",
+_DOC = re.compile(r"(^|/)(readme|changelog|contributing|license|security|agents|claude|gemini|notes?)[^/]*\.(md|txt)$|(^|/)docs?/.*\.(md|txt)$|" + _PKG + r"docs?/.*\.(png|jpe?g|gif|webp|svg|pdf)$",
                   re.IGNORECASE)
 _DOC_SITE = re.compile(r"(^|/)(docusaurus\.config\.\w+|astro\.config\.\w+|mkdocs\.ya?ml|\.vitepress/.*|_config\.yml)$", re.IGNORECASE)
 _WALK_SKIP = {".git", ".agent", "node_modules", ".venv", "venv", "dist", "build", ".next", ".dart_tool", "__pycache__", "target", "vendor"}
@@ -216,6 +216,10 @@ def _git(root: Path, *args: str, env: dict | None = None) -> str | None:
     return p.stdout if p.returncode == 0 else None
 
 
+def _common(d: Path) -> str | None:
+    return _git(d, "rev-parse", "--path-format=absolute", "--git-common-dir") if (d / ".git").exists() else None
+
+
 def _tree(top: Path) -> list[str] | None:
     """`<hash>\\t<path>` of every file git would track, as it is on disk. A copy of the index and a throwaway object
     store: the repository is not touched. None = git could not."""
@@ -239,6 +243,8 @@ def _tree(top: Path) -> list[str] | None:
     for ln in out.splitlines():
         name = ln.split("\t", 1)[-1]
         # submodule or nested repository: git only gives its commit, and it can have uncommitted changes
+        if ln.startswith("160000 ") and _common(top / name) == _common(top):
+            continue  # a worktree of this same repository: somebody else's work
         inner = _tree(top / name) if ln.startswith("160000 ") and (top / name / ".git").exists() else None
         rows += [ln] if inner is None else [r.replace("\t", f"\t{name}/", 1) for r in inner]
     return rows

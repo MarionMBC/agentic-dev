@@ -294,6 +294,9 @@ def test_resume_cannot_jump_the_gate_nor_keep_old_levels(repo):
     ("src/sum.js", "export const a = (b) => b < 3 && b > 1", False), ("src/Repo.php", "<?php class A {}", False),
     ("tests/a.tsx", "", False), ("packages/ui/tests/a.html", "", False), ("src/a.test.tsx", "", False), ("lib/api.dart", "class A {}", False),
     ("app/User.php", "<?php /** @var array<string, mixed> */ class A {}", False), ("src/g.ts", "const f = <T>(x: T) => (<any>x).y", False),
+    ("src/B.js", "// Pantalla\nexport default () => <main>hola</main>", True), ("lib/home.dart", "// x\nWidget build(BuildContext c) => x;", True),
+    ("views/y.php", "<?php\n# x\n// y\n?>\n<h1>hola</h1>", True), ("ios/V.swift", "//\n//  V.swift\nimport SwiftUI", True),
+    ("app/src/test/a.xml.html", "", False),
     ("backend/tests/fixtures/mail.html", "", False), ("src/test/resources/a.html", "", False),
 ])
 def test_what_counts_as_ui(repo, name, text, ui):
@@ -344,6 +347,18 @@ def test_fingerprint_without_git_help_and_across_a_monorepo(repo, tmp_path):
     a = vc.fingerprint(plain)
     (plain / "web" / "a.css").write_text("x", encoding="utf-8")
     assert a and a != vc.fingerprint(plain)
+
+
+def test_fingerprint_ignores_worktrees_but_not_a_published_docs_page(repo):
+    git(repo, "worktree", "add", "-q", "-b", "otra", "wt")
+    a = vc.fingerprint(repo)
+    (repo / "wt" / "index.html").write_text("de otra tarea", encoding="utf-8")
+    assert vc.fingerprint(repo) == a
+    (repo / "docs").mkdir()
+    (repo / "docs" / "guia.md").write_text("x", encoding="utf-8")
+    assert vc.fingerprint(repo) == a
+    (repo / "docs" / "index.html").write_text("x", encoding="utf-8")
+    assert vc.fingerprint(repo) != a
 
 
 def test_fingerprint_covers_sibling_packages(repo):

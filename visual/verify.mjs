@@ -224,8 +224,13 @@ async function webScreen(browser, sc, vp) {
     const landed = where(new URL(page.url()));
     const want = where(new URL(sc.final_path || target, job.url));
     if (landed !== want) bad('redireccion', `se pidió ${want} y terminó en ${landed}`);
-    if (sc.steps?.length) await page.evaluate(() => { window.__before = new WeakSet([...document.querySelectorAll('*')].filter((x) => x.checkVisibility({ opacityProperty: true, visibilityProperty: true }))); });
-    for (const s of sc.steps || []) await step(page, s);
+    for (const s of sc.steps || []) {
+      // what was on screen before the last action: a menu that it opened may cover text, the rest may not
+      if (!/^(wait_for|wait_url|goto)$/.test(Object.keys(s)[0])) {
+        await page.evaluate(() => { window.__before = new WeakSet([...document.querySelectorAll('*')].filter((x) => x.checkVisibility({ opacityProperty: true, visibilityProperty: true }))); });
+      }
+      await step(page, s);
+    }
     if (sc.steps?.length) await settle0(page);
     const until = Date.now() + POLL;
     for (const x of sc.expect || []) e.checks.push(await runExpect(page, x, until));
@@ -285,6 +290,7 @@ async function webScreen(browser, sc, vp) {
       return list.map((el) => ({ h: el.clientHeight, total: el.scrollHeight, big: el.clientHeight > innerHeight * 0.4, name: el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}` }));
     }, ignore);
     e.extra = [];
+    let omitted = 0;
     for (const [i, p] of panels.slice(0, 20).entries()) {
       const to = (y) => page.evaluate(([k, v]) => { window.__panels[k].scrollIntoView({ block: 'nearest' }); window.__panels[k].scrollTop = v; }, [i, y]);
       const at = stops(p.h, p.total, 6);
@@ -293,7 +299,8 @@ async function webScreen(browser, sc, vp) {
         await to(y);
         await page.waitForTimeout(120);
         await painted();
-        if (p.big && e.extra.length < 12) {
+        if (p.big && e.extra.length >= 12) omitted++;
+        else if (p.big) {
           const f = `verify-${slug(sc.id)}-${slug(vp)}-panel${i + 1}-${n + 1}.png`;
           await page.screenshot({ path: path.join(out, f), animations: 'disabled', caret: 'hide' });
           e.extra.push(f);
@@ -301,6 +308,7 @@ async function webScreen(browser, sc, vp) {
       }
       await to(0);
     }
+    if (omitted) e.warnings.push({ rule: 'sin-captura', detail: `${omitted} tramos de paneles se midieron, pero el juez no los ve (tope de 12 capturas)` });
     if (panels.length > 20) e.warnings.push({ rule: 'zona-sin-revisar', detail: `${panels.length} zonas con desplazamiento propio, se revisaron 20` });
     const seen = new Set();
     for (const f of found) {

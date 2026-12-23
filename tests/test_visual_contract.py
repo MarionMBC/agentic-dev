@@ -483,6 +483,7 @@ def test_ui_added_after_the_gate_never_reads_verified(repo, skip):
         assert taskstate.advance(repo, tid)["verification"]["verified"] is False
 
 
+@browser
 def test_unreachable_app_leaves_no_old_captures_and_keeps_handwritten_notes(repo):
     tid, td = passed(repo)
     (td / "visual.md").write_text("# Visual QA\n\nAC9: revisado en impresora.\n", encoding="utf-8")

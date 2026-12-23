@@ -95,6 +95,8 @@ def _specific(e: dict) -> bool:
 def root_file(td: Path, name: str) -> Path | None:
     """A PNG inside the repo: anything else (.env, ../x) would be copied into the evidence and published."""
     root = td.parents[2].resolve()  # <root>/.agent/artifacts/<task>
+    if re.match(r"[A-Za-z]:|[\\/]", name):  # absolute on some system: the same contract must mean the same on all
+        return None
     p = root / name
     try:
         ok = p.suffix.lower() == ".png" and p.resolve().is_relative_to(root) and not is_link_like(p)

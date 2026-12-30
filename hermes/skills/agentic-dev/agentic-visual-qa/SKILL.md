@@ -32,6 +32,9 @@ CVPR 2026). Por eso `task advance` solo sale de VISUAL_QA con evidencia comproba
    - Sesión: `setup` (pasos de login, clave con `{"fill": {"selector": "#clave", "env": "E2E_CLAVE"}}`) o `storage_state`.
    - Flutter, PDF, correo: `{"id": "x", "kind": "image", "file": "test/goldens/x.png", "command": "flutter test --update-goldens …"}`.
      El comando debe generar el PNG en esa corrida.
+   Al escribir el contrato por primera vez, repasa qué otros estados pide la spec: teléfono y tableta (una columna que
+   solo existe en ancho va en una pantalla aparte), papel, archivos que se descargan, edición, comparativos, datos
+   mixtos y vacío. Lo que falte lo va a pedir el juez, y cada ronda vuelve a mirar todas las capturas.
    Al salir de PLAN queda sellado (contrato + bytes de las referencias).
 2. **En VISUAL_QA**: `agentic-dev visual --task T --verify --start`. Falla con expectativa incumplida, diferencia con la
    referencia, texto cortado/tapado/encimado, imagen rota o deformada, página en blanco, `undefined`/`NaN`, desborde
